@@ -1,15 +1,21 @@
 """Download verification results from S3 and update arvo.db.
 
 Usage:
-    python -m flbench.arvo.verify.collect \\
-        --access-key KEY --secret-key SECRET
+    python -m flbench.arvo.verify.collect --summary
+
+Credentials are read from the .env file (S3_ACCESS_KEY / S3_SECRET_KEY)
+or overridden with --access-key / --secret-key.
 """
 
 import argparse
 import json
+import os
 
 import boto3
 from botocore.client import Config
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from flbench.arvo import ArvoDB
 
@@ -42,54 +48,33 @@ def _fetch_all_results(s3) -> list[dict]:
     return results
 
 
-def _update_db(results: list[dict], db: ArvoDB) -> tuple[int, int]:
-    """Write verified flags to arvo.db. Returns (verified, failed) counts."""
-    verified_count = failed_count = 0
-    conn = db._conn
-    for r in results:
-        local_id = r.get("local_id")
-        verified = 1 if r.get("verified") else 0
-        conn.execute(
-            "UPDATE arvo SET verified = ? WHERE localId = ?",
-            (verified, local_id),
-        )
-        if verified:
-            verified_count += 1
-        else:
-            failed_count += 1
-    conn.commit()
-    return verified_count, failed_count
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Pull S3 verification results and update arvo.db"
     )
-    parser.add_argument("--access-key", required=True, help="S3 access key")
-    parser.add_argument("--secret-key", required=True, help="S3 secret key")
+    parser.add_argument("--access-key", default=os.getenv("S3_ACCESS_KEY"), help="S3 access key")
+    parser.add_argument("--secret-key", default=os.getenv("S3_SECRET_KEY"), help="S3 secret key")
     parser.add_argument(
         "--summary", action="store_true",
-        help="Print per-entry failure steps instead of just counts"
+        help="Print per-status breakdown"
     )
     args = parser.parse_args()
+
+    if not args.access_key or not args.secret_key:
+        parser.error("S3 credentials required: pass --access-key/--secret-key or set S3_ACCESS_KEY/S3_SECRET_KEY in .env")
 
     s3 = _s3_client(args.access_key, args.secret_key)
     results = _fetch_all_results(s3)
     print(f"Downloaded {len(results)} result(s) from S3.")
 
-    if args.summary:
-        from collections import Counter
-        step_counts = Counter(
-            r.get("failed_step") or "verified" for r in results
-        )
-        print("\nOutcome breakdown:")
-        for step, count in step_counts.most_common():
-            print(f"  {step:<20} {count}")
-
     with ArvoDB() as db:
-        verified, failed = _update_db(results, db)
+        counts = db.update_results(results)
 
-    print(f"\narvo.db updated — verified: {verified}, failed: {failed}")
+    print(f"\narvo.db updated — {len(results)} result(s) written.")
+    if args.summary:
+        print("\nStatus breakdown:")
+        for status, count in sorted(counts.items(), key=lambda x: -x[1]):
+            print(f"  {status:<30} {count}")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ _COLUMN_MAP = {
     "patch_located": "patch_located",
     "patch_url": "patch_url",
     "verified": "verified",
+    "status": "status",
     "fuzz_target": "fuzz_target",
     "fuzz_engine": "fuzz_engine",
     "sanitizer": "sanitizer",
@@ -30,6 +31,22 @@ _COLUMN_MAP = {
     "submodule_bug": "submodule_bug",
 }
 
+# All valid status values
+# pending               - not yet attempted
+# success               - patch verified (all 6 steps passed)
+# failed:download_patch - step 1: could not download the patch
+# failed:compile_before - step 2: pre-patch compilation failed
+# failed:poc_before     - step 3: PoC did not crash before patch
+# failed:patch_apply    - step 4: git apply / patch failed
+# failed:compile_after  - step 5: post-patch compilation failed
+# failed:poc_after      - step 6: patch did not fix the crash
+# error                 - unforeseen error (kubectl failure, unexpected exit, etc.)
+# oom                   - container was OOMKilled
+STATUS_PENDING = "pending"
+STATUS_SUCCESS = "success"
+STATUS_ERROR = "error"
+STATUS_OOM = "oom"
+
 
 def _row_to_bug(row: sqlite3.Row) -> ArvoBug:
     return ArvoBug(
@@ -41,6 +58,7 @@ def _row_to_bug(row: sqlite3.Row) -> ArvoBug:
         patch_located=bool(row["patch_located"]),
         patch_url=row["patch_url"],
         verified=bool(row["verified"]),
+        status=row["status"] or STATUS_PENDING,
         fuzz_target=row["fuzz_target"],
         fuzz_engine=row["fuzz_engine"],
         sanitizer=row["sanitizer"],
@@ -67,6 +85,19 @@ class ArvoDB:
             )
         self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add the status column if it does not already exist."""
+        existing = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(arvo)")
+        }
+        if "status" not in existing:
+            self._conn.execute(
+                "ALTER TABLE arvo ADD COLUMN status TEXT DEFAULT 'pending'"
+            )
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -104,7 +135,6 @@ class ArvoDB:
         Example:
             db.filter(language="c++", sanitizer="asan")
         """
-        # Map snake_case kwargs back to DB column names
         reverse_map = {v: k for k, v in _COLUMN_MAP.items()}
         conditions, values = [], []
         for key, value in kwargs.items():
@@ -126,22 +156,36 @@ class ArvoDB:
     # Write methods
     # ------------------------------------------------------------------
 
-    def update_verified(self, results: list[dict]) -> tuple[int, int]:
-        """Update the verified flag from a list of result dicts.
-
-        Each dict must have ``local_id`` (int) and ``verified`` (bool).
-        Returns (verified_count, failed_count).
-        """
-        verified_count = failed_count = 0
-        for r in results:
-            flag = 1 if r.get("verified") else 0
-            self._conn.execute(
-                "UPDATE arvo SET verified = ? WHERE localId = ?",
-                (flag, int(r["local_id"])),
-            )
-            if flag:
-                verified_count += 1
-            else:
-                failed_count += 1
+    def set_status(self, local_id: int, status: str) -> None:
+        """Update the status (and verified flag) for a single entry."""
+        verified = 1 if status == STATUS_SUCCESS else 0
+        self._conn.execute(
+            "UPDATE arvo SET status = ?, verified = ? WHERE localId = ?",
+            (status, verified, local_id),
+        )
         self._conn.commit()
-        return verified_count, failed_count
+
+    def update_results(self, results: list[dict]) -> dict[str, int]:
+        """Write status and verified flag from a list of S3 result dicts.
+
+        Each dict must have ``local_id`` (int), ``verified`` (bool), and
+        optionally ``failed_step`` (str | None).
+
+        Returns a counter dict mapping status value → count.
+        """
+        counts: dict[str, int] = {}
+        for r in results:
+            if r.get("verified"):
+                status = STATUS_SUCCESS
+            elif r.get("failed_step"):
+                status = f"failed:{r['failed_step']}"
+            else:
+                status = STATUS_ERROR
+            verified = 1 if status == STATUS_SUCCESS else 0
+            self._conn.execute(
+                "UPDATE arvo SET status = ?, verified = ? WHERE localId = ?",
+                (status, verified, int(r["local_id"])),
+            )
+            counts[status] = counts.get(status, 0) + 1
+        self._conn.commit()
+        return counts

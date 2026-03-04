@@ -65,19 +65,18 @@ The verification pipeline runs each ARVO entry through 6 steps inside a K8s job 
 
 Results are uploaded to Ceph S3 and collected back into `arvo.db`.
 
+Credentials are loaded automatically from `.env` (`S3_ACCESS_KEY`, `S3_SECRET_KEY`).
+
 **Submit jobs:**
 ```bash
 python -m flbench.arvo.verify.submit \
-    --access-key $S3_ACCESS_KEY --secret-key $S3_SECRET_KEY \
     --namespace <your-namespace> \
     --language c++ --limit 100
 ```
 
 **Collect results:**
 ```bash
-python -m flbench.arvo.verify.collect \
-    --access-key $S3_ACCESS_KEY --secret-key $S3_SECRET_KEY \
-    --summary
+python -m flbench.arvo.verify.collect --summary
 ```
 
 ## Contributing

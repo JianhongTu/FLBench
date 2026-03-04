@@ -12,6 +12,7 @@ class ArvoBug:
     patch_located: bool
     patch_url: Optional[str]
     verified: bool
+    status: str
     fuzz_target: Optional[str]
     fuzz_engine: Optional[str]
     sanitizer: Optional[str]
