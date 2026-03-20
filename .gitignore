@@ -29,3 +29,6 @@ Thumbs.db
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb
+
+clean_patches/*
+assets/*
