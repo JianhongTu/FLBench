@@ -2,14 +2,19 @@
 
 A research benchmark for fault localization, built on top of the [ARVO](https://github.com/n132/ARVO) dataset of reproducible OSS-Fuzz vulnerabilities.
 
-## Overview
-
-FLBench provides tooling to:
-1. **Query** the ARVO vulnerability database (6,138 entries with vulnerable/fixed Docker images and patches)
-2. **Verify** patches at scale by submitting batch jobs to a Kubernetes cluster and collecting results back into the local database
-
 Each ARVO entry includes a vulnerable Docker image, a fixed Docker image, a patch URL, and a crash reproducer — making it a self-contained ground truth for fault localization experiments.
 
+## Overview
+
+FLBench provides two main capabilities:
+
+1. **Query** the ARVO vulnerability database (6,138 entries across C/C++, Python, and other languages), each with metadata including project, crash type, sanitizer, language, and fix commit.
+2. **Verify patches at scale** by running a 6-step pipeline inside K8s jobs on the vulnerable Docker images, collecting results back into the local database. This includes generating patches with an LLM agent for entries that fail native patch application.
+
+See the module READMEs for details:
+- [`src/flbench/arvo/`](src/flbench/arvo/README.md) — database interface (`ArvoDB`, `ArvoBug`)
+- [`src/flbench/arvo/verify/`](src/flbench/arvo/verify/README.md) — patch verification pipeline (K8s jobs, S3 result transport)
+- [`src/flbench/agent/`](src/flbench/agent/README.md) — LLM agent that generates patches for `failed:patch_apply` entries
 
 ## Setup
 
@@ -29,7 +34,12 @@ pip install -e .
 bash scripts/downlaod_arvo_db.sh
 ```
 
-## Usage
+**4. Set credentials** (S3 and, for the agent, an OpenAI-compatible API key):
+```bash
+cp .env.example .env  # then fill in S3_ACCESS_KEY, S3_SECRET_KEY, OPENAI_BASE_URL
+```
+
+## Quick Start
 
 ### Query the database
 
@@ -37,47 +47,29 @@ bash scripts/downlaod_arvo_db.sh
 from flbench.arvo import ArvoDB
 
 with ArvoDB() as db:
-    # Get a single entry
     bug = db.get(40096184)
     print(bug.project, bug.crash_type)
 
-    # Filter by language and sanitizer
     df = db.filter(language="c++", sanitizer="asan")
-
-    # Raw SQL
-    top = db.query(
-        "SELECT project, COUNT(*) as n FROM arvo GROUP BY project ORDER BY n DESC LIMIT 5"
-    )
 ```
 
-### Patch verification pipeline
+### Run the full patch-verification pipeline
 
-The verification pipeline runs each ARVO entry through 6 steps inside a K8s job using the vulnerable Docker image:
-
-| Step | Action | Expected |
-|---|---|---|
-| 1 | Download patch | success |
-| 2 | `arvo compile` (pre-patch) | exit 0 |
-| 3 | `arvo` run PoC | **crash** (non-zero) |
-| 4 | `git apply patch.diff` | exit 0 |
-| 5 | `arvo compile` (post-patch) | exit 0 |
-| 6 | `arvo` run PoC | **no crash** (exit 0) |
-
-Results are uploaded to Ceph S3 and collected back into `arvo.db`.
-
-Credentials are loaded automatically from `.env` (`S3_ACCESS_KEY`, `S3_SECRET_KEY`).
-
-**Submit jobs:**
 ```bash
-python -m flbench.arvo.verify.submit \
-    --namespace <your-namespace> \
-    --language c++ --limit 100
-```
-
-**Collect results:**
-```bash
+# 1. Verify pending entries
+python -m flbench.arvo.verify.submit --namespace my-ns --limit 100
 python -m flbench.arvo.verify.collect --summary
+
+# 2. Generate agent patches for failed:patch_apply entries
+python -m flbench.agent.submit --model minimax-m2 --namespace my-ns --limit 50
+python -m flbench.agent.collect --summary
+
+# 3. Verify agent-generated patches
+python -m flbench.arvo.verify.submit --mode verify-agent --namespace my-ns
+python -m flbench.arvo.verify.collect --mode verify-agent --summary
 ```
+
+See [`src/flbench/arvo/verify/README.md`](src/flbench/arvo/verify/README.md) for all pipeline modes and options.
 
 ## Contributing
 

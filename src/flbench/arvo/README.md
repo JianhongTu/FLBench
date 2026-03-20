@@ -73,3 +73,22 @@ You can also pass a custom database path:
 ```python
 db = ArvoDB("/path/to/custom/arvo.db")
 ```
+
+## Verification Status
+
+The `status` column tracks the result of the 6-step patch verification pipeline (see [`verify/`](verify/README.md)).
+
+| Status | Count | Description |
+|---|---|---|
+| `success` | 1,362 | All 6 steps passed |
+| `failed:patch_apply` | 1,910 | Patch could not be applied |
+| `oom` | 1,137 | Container OOMKilled |
+| `failed:compile_after` | 737 | Post-patch compilation failed |
+| `failed:compile_before` | 434 | Pre-patch compilation failed |
+| `failed:poc_after` | 247 | Patch did not fix the crash |
+| `failed:download_patch` | 232 | Patch URL unreachable |
+| `failed:poc_before` | 19 | PoC did not crash before patch |
+| `error` | 42 | Unexpected error |
+| `pending` | 18 | Not yet attempted |
+
+Of the **1,362 verified entries**, 201 were fixed by agent-generated patches and 1,161 by the original human-written patches. All verified patches are collected in S3 at `s3://flbench-verification/verified-patches/<local_id>.diff`.
