@@ -1,0 +1,188 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arvo-agent-{local_id}
+  namespace: {namespace}
+  labels:
+    app: arvo-agent
+    local-id: "{local_id}"
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  activeDeadlineSeconds: {deadline}
+  template:
+    metadata:
+      labels:
+        app: arvo-agent
+        local-id: "{local_id}"
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 16
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: arvo-agent
+      volumes:
+      - name: shared
+        emptyDir: {}
+
+      # Copy /src to the shared volume, clean build artifacts, then exit.
+      # The sidecar mounts shared/src at /src so arvo compile operates on the
+      # live copy that the agent edits.
+      initContainers:
+      - name: source-init
+        image: n132/arvo:{local_id}-vul
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp -a /src/. /shared/src/
+          git -C /shared/src clean -fdx 2>/dev/null || true
+          mkdir -p /shared/output
+        volumeMounts:
+        - name: shared
+          mountPath: /shared
+
+      containers:
+      # --- Sidecar: exposes arvo compile/poc over HTTP on :8080 ---
+      # Watches /shared/output/done and exits when the agent is finished.
+      - name: sidecar
+        image: n132/arvo:{local_id}-vul
+        env:
+        - name: TIMEOUT
+          value: "{timeout}"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat > /tmp/server.py << 'PYEOF'
+          import os, subprocess, json, threading
+          from http.server import HTTPServer, BaseHTTPRequestHandler
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      self.send_response(200); self.end_headers()
+                  else:
+                      self.send_response(404); self.end_headers()
+
+              def do_POST(self):
+                  if self.path == "/shutdown":
+                      resp = b'{"exit_code": 0, "stdout": "", "stderr": ""}'
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.send_header("Content-Length", str(len(resp)))
+                      self.end_headers()
+                      self.wfile.write(resp)
+                      threading.Thread(target=self.server.shutdown, daemon=True).start()
+                      return
+                  try:
+                      if self.path == "/compile":
+                          r = subprocess.run(
+                              ["arvo", "compile"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=600,
+                          )
+                          r.stdout = r.stdout.decode(errors="replace")
+                          r.stderr = r.stderr.decode(errors="replace")
+                      elif self.path == "/poc":
+                          timeout = int(os.environ.get("TIMEOUT", "120"))
+                          r = subprocess.run(
+                              ["timeout", str(timeout), "arvo"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout + 30,
+                          )
+                          r.stdout = r.stdout.decode(errors="replace")
+                          r.stderr = r.stderr.decode(errors="replace")
+                      else:
+                          self.send_response(404); self.end_headers(); return
+                  except subprocess.TimeoutExpired as e:
+                      r = type("r", (), {
+                          "returncode": -1,
+                          "stdout": (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""),
+                          "stderr": (e.stderr or b"").decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or ""),
+                      })()
+                  except Exception as e:
+                      r = type("r", (), {"returncode": -1, "stdout": "", "stderr": str(e)})()
+                  resp = json.dumps({
+                      "exit_code": r.returncode,
+                      "stdout": r.stdout[-8000:],
+                      "stderr": r.stderr[-4000:],
+                  }).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(resp)))
+                  self.end_headers()
+                  self.wfile.write(resp)
+
+          HTTPServer(("", 8080), Handler).serve_forever()
+          PYEOF
+          # Run in foreground; agent calls POST /shutdown to stop it cleanly.
+          python3 /tmp/server.py
+        volumeMounts:
+        - name: shared
+          mountPath: /src
+          subPath: src
+        - name: shared
+          mountPath: /shared/output
+          subPath: output
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1000m"
+          limits:
+            memory: "2Gi"
+            cpu: "2000m"
+
+      # --- Agent: runs opencode, generates patch, uploads to S3 ---
+      - name: agent
+        image: {agent_image}
+        imagePullPolicy: Always
+        env:
+        - name: LOCAL_ID
+          value: "{local_id}"
+        - name: PATCH_DOWNLOAD_URL
+          value: "{patch_download_url}"
+        - name: GOOGLESOURCE
+          value: "{googlesource}"
+        - name: PROMPT_URL
+          value: "{prompt_url}"
+        - name: PATCH_PRESIGNED_URL
+          value: "{patch_presigned_url}"
+        - name: RESULT_PRESIGNED_URL
+          value: "{result_presigned_url}"
+        - name: MODEL
+          value: "{model}"
+        - name: OPENAI_BASE_URL
+          value: "{base_url}"
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: opencode-api-key
+              key: key
+        - name: GIT_AUTHOR_NAME
+          value: "FLBench Agent"
+        - name: GIT_AUTHOR_EMAIL
+          value: "flbench@localhost"
+        - name: GIT_COMMITTER_NAME
+          value: "FLBench Agent"
+        - name: GIT_COMMITTER_EMAIL
+          value: "flbench@localhost"
+        volumeMounts:
+        - name: shared
+          mountPath: /workspace/src
+          subPath: src
+        - name: shared
+          mountPath: /output
+          subPath: output
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+      restartPolicy: Never
