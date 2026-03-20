@@ -1,8 +1,19 @@
-"""Submit K8s patch-verification jobs for unverified ARVO entries.
+"""Submit K8s jobs for ARVO patch verification.
 
-Usage:
+Modes
+-----
+verify (default)
+    Run the 6-step patch verification pipeline for pending/error entries.
+
     python -m flbench.arvo.verify.submit \\
         --namespace my-ns --concurrency 64 --limit 300
+
+verify-agent
+    Run the same pipeline for failed:patch_apply entries using agent-generated
+    patches from S3 (agent-patches/<id>.diff). Results go to agent-verify-results/.
+
+    python -m flbench.arvo.verify.submit --mode verify-agent \\
+        --namespace my-ns --concurrency 64
 
 Credentials are read from the .env file (S3_ACCESS_KEY / S3_SECRET_KEY)
 or overridden with --access-key / --secret-key.
@@ -27,13 +38,15 @@ from rich.table import Table
 
 from flbench.arvo import ArvoDB
 from flbench.arvo.db import STATUS_ERROR, STATUS_OOM
-from .job import make_job_manifest
+from .job import make_agent_verify_manifest, make_job_manifest
 
 console = Console()
 
 S3_ENDPOINT = "https://s3-west.nrp-nautilus.io"
 S3_BUCKET = "flbench-verification"
 RESULTS_PREFIX = "results/"
+AGENT_PATCHES_PREFIX = "agent-patches/"
+AGENT_VERIFY_RESULTS_PREFIX = "agent-verify-results/"
 
 
 def _s3_client(access_key: str, secret_key: str):
@@ -58,6 +71,52 @@ def _presigned_put_url(s3, local_id: int, ttl: int = 86400) -> str:
     )
 
 
+def _presigned_get_agent_patch_url(s3, local_id: int, ttl: int = 86400 * 7) -> str:
+    """Return a presigned GET URL for the agent patch (7-day TTL by default)."""
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": f"{AGENT_PATCHES_PREFIX}{local_id}.diff"},
+        ExpiresIn=ttl,
+    )
+
+
+def _presigned_put_agent_verify_result_url(s3, local_id: int, ttl: int = 86400) -> str:
+    """Return a presigned PUT URL for the agent-patch verification result."""
+    return s3.generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": S3_BUCKET,
+            "Key": f"{AGENT_VERIFY_RESULTS_PREFIX}{local_id}.json",
+            "ContentType": "application/json",
+        },
+        ExpiresIn=ttl,
+    )
+
+
+def _existing_agent_patch_ids(s3) -> set[int]:
+    """Return local_ids that have an agent patch file in S3."""
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = set()
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=AGENT_PATCHES_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(AGENT_PATCHES_PREFIX).removesuffix(".diff")
+            if stem.isdigit():
+                ids.add(int(stem))
+    return ids
+
+
+def _existing_agent_verify_result_ids(s3) -> set[int]:
+    """Return local_ids that already have an agent-verify result in S3 (to skip re-runs)."""
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = set()
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=AGENT_VERIFY_RESULTS_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(AGENT_VERIFY_RESULTS_PREFIX).removesuffix(".json")
+            if stem.isdigit():
+                ids.add(int(stem))
+    return ids
+
+
 def _apply(manifest: str, dry_run: bool) -> str | None:
     """Apply a manifest via kubectl. Returns error string or None on success."""
     if dry_run:
@@ -75,8 +134,8 @@ def _apply(manifest: str, dry_run: bool) -> str | None:
     return None
 
 
-def _count_active_jobs(namespace: str) -> int:
-    """Count all arvo-verify pods (all phases, including recently completed).
+def _count_active_jobs(namespace: str, app_label: str = "arvo-verify") -> int:
+    """Count all pods for the given app label (all phases, including recently completed).
 
     Completed pods persist until their TTL expires and still consume quota slots,
     so we count them here to avoid exceeding the namespace pod quota.
@@ -85,7 +144,7 @@ def _count_active_jobs(namespace: str) -> int:
         [
             "kubectl", "get", "pods",
             "-n", namespace,
-            "-l", "app=arvo-verify",
+            "-l", f"app={app_label}",
             "--no-headers", "-o", "name",
         ],
         capture_output=True,
@@ -97,10 +156,10 @@ def _count_active_jobs(namespace: str) -> int:
     return len(lines)
 
 
-def _get_oom_killed_ids(namespace: str, seen: set[int]) -> list[int]:
-    """Return local_ids of newly OOMKilled arvo-verify pods not already in `seen`."""
+def _get_oom_killed_ids(namespace: str, seen: set[int], app_label: str = "arvo-verify") -> list[int]:
+    """Return local_ids of newly OOMKilled pods not already in `seen`."""
     result = subprocess.run(
-        ["kubectl", "get", "pods", "-n", namespace, "-l", "app=arvo-verify", "-o", "json"],
+        ["kubectl", "get", "pods", "-n", namespace, "-l", f"app={app_label}", "-o", "json"],
         capture_output=True,
         text=True,
     )
@@ -122,10 +181,10 @@ def _get_oom_killed_ids(namespace: str, seen: set[int]) -> list[int]:
         return []
 
 
-def _delete_job(namespace: str, local_id: int) -> None:
+def _delete_job(namespace: str, local_id: int, job_prefix: str = "arvo-verify") -> None:
     """Delete a K8s job by local_id to free up pod quota slots."""
     subprocess.run(
-        ["kubectl", "delete", "job", f"arvo-verify-{local_id}",
+        ["kubectl", "delete", "job", f"{job_prefix}-{local_id}",
          "-n", namespace, "--ignore-not-found"],
         capture_output=True,
         text=True,
@@ -135,10 +194,10 @@ def _delete_job(namespace: str, local_id: int) -> None:
 _IMAGE_PULL_ERRORS = {"ErrImagePull", "ImagePullBackOff"}
 
 
-def _get_image_pull_error_ids(namespace: str, seen: set[int]) -> list[int]:
-    """Return local_ids of arvo-verify pods stuck in ErrImagePull/ImagePullBackOff."""
+def _get_image_pull_error_ids(namespace: str, seen: set[int], app_label: str = "arvo-verify") -> list[int]:
+    """Return local_ids of pods stuck in ErrImagePull/ImagePullBackOff."""
     result = subprocess.run(
-        ["kubectl", "get", "pods", "-n", namespace, "-l", "app=arvo-verify", "-o", "json"],
+        ["kubectl", "get", "pods", "-n", namespace, "-l", f"app={app_label}", "-o", "json"],
         capture_output=True,
         text=True,
     )
@@ -164,10 +223,10 @@ def _get_image_pull_error_ids(namespace: str, seen: set[int]) -> list[int]:
         return []
 
 
-def _get_failed_pod_ids(namespace: str, seen: set[int]) -> list[int]:
-    """Return local_ids of newly failed (non-OOMKilled) arvo-verify pods not in `seen`."""
+def _get_failed_pod_ids(namespace: str, seen: set[int], app_label: str = "arvo-verify") -> list[int]:
+    """Return local_ids of newly failed (non-OOMKilled) pods not in `seen`."""
     result = subprocess.run(
-        ["kubectl", "get", "pods", "-n", namespace, "-l", "app=arvo-verify",
+        ["kubectl", "get", "pods", "-n", namespace, "-l", f"app={app_label}",
          "--field-selector=status.phase=Failed", "-o", "json"],
         capture_output=True,
         text=True,
@@ -213,27 +272,48 @@ def main() -> None:
     parser.add_argument("--secret-key", default=os.getenv("S3_SECRET_KEY"), help="S3 secret key")
     parser.add_argument("--namespace", default="wang-research-lab", help="K8s namespace")
     parser.add_argument("--limit", type=int, default=None, help="Max total jobs to submit")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed for deterministic sampling (default: 42)")
     parser.add_argument("--concurrency", type=int, default=64,
                         help="Max concurrent jobs in the namespace (default: 64)")
     parser.add_argument("--poll-interval", type=int, default=30,
                         help="Seconds between active-job polls when waiting for slots (default: 30)")
     parser.add_argument("--language", default=None, help="Filter by language (e.g. c++)")
     parser.add_argument("--timeout", type=int, default=120, help="PoC run timeout (seconds)")
+    parser.add_argument("--submit-delay", type=float, default=0.3,
+                        help="Seconds between kubectl create calls to avoid API server overload (default: 0.3)")
     parser.add_argument("--dry-run", action="store_true", help="Print manifests, do not apply")
+    parser.add_argument(
+        "--mode", choices=["verify", "verify-agent"], default="verify",
+        help="verify: run patch verification pipeline (default); "
+             "verify-agent: run verification on agent-generated patches from S3",
+    )
     args = parser.parse_args()
 
     if not args.access_key or not args.secret_key:
         parser.error("S3 credentials required: pass --access-key/--secret-key or set S3_ACCESS_KEY/S3_SECRET_KEY in .env")
 
-    console.print(Panel.fit(
-        "[bold]ARVO Patch Verification — Job Submitter[/bold]",
-        border_style="cyan",
-    ))
+    agent_verify_mode = args.mode == "verify-agent"
+    app_label = "arvo-verify-agent" if agent_verify_mode else "arvo-verify"
+    job_prefix = app_label
+
+    if agent_verify_mode:
+        title = "[bold]ARVO Agent Patch Verification — Job Submitter[/bold]"
+    else:
+        title = "[bold]ARVO Patch Verification — Job Submitter[/bold]"
+    console.print(Panel.fit(title, border_style="cyan"))
 
     # 1. Load entries from DB (keep connection open for status writes during submission)
     db = ArvoDB()
-    with console.status("Loading pending/error entries from arvo.db…"):
-        if args.language:
+    with console.status("Loading entries from arvo.db…"):
+        if agent_verify_mode:
+            sql = "SELECT localId, patch_url FROM arvo WHERE status = 'failed:patch_apply'"
+            params = ()
+            if args.language:
+                sql += " AND language = ?"
+                params = (args.language,)
+            df = db.query(sql, params)
+        elif args.language:
             df = db.query(
                 "SELECT localId, patch_url FROM arvo"
                 " WHERE status IN ('pending', 'error') AND language = ?",
@@ -241,12 +321,29 @@ def main() -> None:
             )
         else:
             df = db.query("SELECT localId, patch_url FROM arvo WHERE status IN ('pending', 'error')")
-        if args.limit:
-            df = df.head(args.limit)
-        df = df.sample(frac=1).reset_index(drop=True)
+
+    # For verify-agent: cross-reference with S3 to keep only entries with an agent patch,
+    # and skip entries already verified.
+    if agent_verify_mode:
+        with console.status("Checking S3 for agent patches and existing results…"):
+            s3_early = _s3_client(args.access_key, args.secret_key)
+            patch_ids = _existing_agent_patch_ids(s3_early)
+            done_ids = _existing_agent_verify_result_ids(s3_early)
+        before = len(df)
+        df = df[df["local_id"].isin(patch_ids) & ~df["local_id"].isin(done_ids)].reset_index(drop=True)
+        console.print(
+            f"  Agent patches in S3 : [cyan]{len(patch_ids)}[/cyan]\n"
+            f"  Already verified    : [cyan]{len(done_ids)}[/cyan]\n"
+            f"  Eligible to submit  : [cyan]{len(df)}[/cyan] "
+            f"(of {before} failed:patch_apply)"
+        )
+
+    with console.status("Sampling entries…"):
+        n = min(args.limit, len(df)) if args.limit else len(df)
+        df = df.sample(n=n, random_state=args.seed).reset_index(drop=True)
 
     if df.empty:
-        console.print("[yellow]No pending or error entries found.[/yellow]")
+        console.print("[yellow]No matching entries found.[/yellow]")
         return
 
     concurrency = args.concurrency
@@ -267,7 +364,7 @@ def main() -> None:
 
     # 4. Connect to S3
     with console.status("Connecting to S3…"):
-        s3 = _s3_client(args.access_key, args.secret_key)
+        s3 = s3_early if agent_verify_mode else _s3_client(args.access_key, args.secret_key)
 
     # 5. Rolling submission: fill up to `concurrency` slots, poll until slots free, repeat
     rows = list(df.iterrows())
@@ -289,30 +386,32 @@ def main() -> None:
 
         while idx < total:
             # Check for newly OOMKilled pods each poll cycle
-            for oom_id in _get_oom_killed_ids(args.namespace, seen_oom):
+            for oom_id in _get_oom_killed_ids(args.namespace, seen_oom, app_label):
                 console.print(f"[red][OOMKilled][/red] local_id={oom_id}")
-                db.set_status(oom_id, STATUS_OOM)
-                _delete_job(args.namespace, oom_id)
+                if not agent_verify_mode:
+                    db.set_status(oom_id, STATUS_OOM)
+                _delete_job(args.namespace, oom_id, job_prefix)
                 seen_oom.add(oom_id)
                 oom_count += 1
 
             # Clean up failed pods (result already uploaded to S3 by the job)
-            for failed_id in _get_failed_pod_ids(args.namespace, seen_failed | seen_oom):
+            for failed_id in _get_failed_pod_ids(args.namespace, seen_failed | seen_oom, app_label):
                 console.print(f"[yellow][FAILED][/yellow] local_id={failed_id}, deleting job")
-                _delete_job(args.namespace, failed_id)
+                _delete_job(args.namespace, failed_id, job_prefix)
                 seen_failed.add(failed_id)
                 failed_count += 1
 
             # Clean up pods stuck on image pull errors
             seen_all = seen_image_pull | seen_oom | seen_failed
-            for ip_id in _get_image_pull_error_ids(args.namespace, seen_all):
+            for ip_id in _get_image_pull_error_ids(args.namespace, seen_all, app_label):
                 console.print(f"[red][ImagePullError][/red] local_id={ip_id}")
-                db.set_status(ip_id, STATUS_ERROR)
-                _delete_job(args.namespace, ip_id)
+                if not agent_verify_mode:
+                    db.set_status(ip_id, STATUS_ERROR)
+                _delete_job(args.namespace, ip_id, job_prefix)
                 seen_image_pull.add(ip_id)
                 image_pull_count += 1
 
-            active = _count_active_jobs(args.namespace)
+            active = _count_active_jobs(args.namespace, app_label)
             slots = concurrency - active
 
             if slots <= 0:
@@ -326,23 +425,37 @@ def main() -> None:
             batch = rows[idx: idx + slots]
             for _, row in batch:
                 local_id = int(row["local_id"])
-                presigned_url = _presigned_put_url(s3, local_id)
-                manifest = make_job_manifest(
-                    local_id=local_id,
-                    patch_url=row["patch_url"],
-                    presigned_url=presigned_url,
-                    namespace=args.namespace,
-                    timeout=args.timeout,
-                )
+                if agent_verify_mode:
+                    patch_download_url = _presigned_get_agent_patch_url(s3, local_id)
+                    presigned_url = _presigned_put_agent_verify_result_url(s3, local_id)
+                    manifest = make_agent_verify_manifest(
+                        local_id=local_id,
+                        patch_download_url=patch_download_url,
+                        presigned_url=presigned_url,
+                        namespace=args.namespace,
+                        timeout=args.timeout,
+                    )
+                else:
+                    presigned_url = _presigned_put_url(s3, local_id)
+                    manifest = make_job_manifest(
+                        local_id=local_id,
+                        patch_url=row["patch_url"],
+                        presigned_url=presigned_url,
+                        namespace=args.namespace,
+                        timeout=args.timeout,
+                    )
                 err = _apply(manifest, args.dry_run)
                 if err:
                     console.print(f"[red][ERROR][/red] {local_id}: {err}")
-                    db.set_status(local_id, STATUS_ERROR)
+                    if not agent_verify_mode:
+                        db.set_status(local_id, STATUS_ERROR)
                     errors += 1
                 else:
                     submitted += 1
                 idx += 1
                 progress.advance(task)
+                if args.submit_delay and not args.dry_run:
+                    time.sleep(args.submit_delay)
 
     db.close()
 
