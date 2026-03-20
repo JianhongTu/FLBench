@@ -15,6 +15,13 @@ spec:
         app: arvo-verify
         local-id: "{local_id}"
     spec:
+      topologySpreadConstraints:
+      - maxSkew: 2
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: arvo-verify
       containers:
       - name: verifier
         image: n132/arvo:{local_id}-vul
@@ -64,7 +71,11 @@ spec:
 
           # Step 1: Download patch
           echo "[1/6] Downloading patch from $PATCH_DOWNLOAD_URL"
-          if wget -q -O /tmp/patch.diff "$PATCH_DOWNLOAD_URL"; then
+          if wget -q --user-agent="git/2.39.0" -O /tmp/patch.diff "$PATCH_DOWNLOAD_URL"; then
+            # googlesource and Gitiles hosts return base64-encoded content with ?format=TEXT
+            if echo "$PATCH_DOWNLOAD_URL" | grep -qE "googlesource\.com|git\.libreoffice\.org"; then
+              base64 -d /tmp/patch.diff > /tmp/patch.diff.decoded && mv /tmp/patch.diff.decoded /tmp/patch.diff
+            fi
             step_download=true
           else
             failed_step='"download_patch"'; upload_result; exit 1
