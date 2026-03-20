@@ -1,0 +1,139 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arvo-verify-final-{local_id}
+  namespace: {namespace}
+  labels:
+    app: arvo-verify-final
+    local-id: "{local_id}"
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 60
+  template:
+    metadata:
+      labels:
+        app: arvo-verify-final
+        local-id: "{local_id}"
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 2
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: arvo-verify-final
+      containers:
+      - name: verifier
+        image: n132/arvo:{local_id}-vul
+        env:
+        - name: LOCAL_ID
+          value: "{local_id}"
+        - name: PRESIGNED_URL
+          value: "{presigned_url}"
+        - name: PATCH_DOWNLOAD_URL
+          value: "{patch_download_url}"
+        - name: TIMEOUT
+          value: "{timeout}"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -u
+          apt-get install -y -q wget 2>/dev/null || true
+          step_download=false
+          step_compile_before=false
+          step_poc_before=false
+          step_patch_apply=false
+          step_compile_after=false
+          step_poc_after=false
+          failed_step=null
+          compile_before_seconds=null
+          compile_after_seconds=null
+
+          upload_result() {
+            if [ "$compile_before_seconds" != "null" ] && [ "$compile_after_seconds" != "null" ]; then
+              compile_time_seconds=$(( (compile_before_seconds + compile_after_seconds) / 2 ))
+            elif [ "$compile_before_seconds" != "null" ]; then
+              compile_time_seconds=$compile_before_seconds
+            else
+              compile_time_seconds=null
+            fi
+            cat > /tmp/result.json << JSON
+          {"local_id":$LOCAL_ID,"verified":$step_poc_after,"failed_step":$failed_step,"compile_time_seconds":$compile_time_seconds,"steps":{"download_patch":$step_download,"compile_before":$step_compile_before,"poc_before":$step_poc_before,"patch_apply":$step_patch_apply,"compile_after":$step_compile_after,"poc_after":$step_poc_after}}
+          JSON
+            wget -q -O /dev/null \
+              --method=PUT \
+              --header="Content-Type: application/json" \
+              --body-file=/tmp/result.json \
+              "$PRESIGNED_URL" \
+              || echo "[WARN] S3 upload failed"
+          }
+
+          # Step 1: Download verified patch from S3 via presigned URL
+          echo "[1/6] Downloading verified patch from $PATCH_DOWNLOAD_URL"
+          if wget -q -O /tmp/patch.diff "$PATCH_DOWNLOAD_URL"; then
+            step_download=true
+          else
+            failed_step='"download_patch"'; upload_result; exit 1
+          fi
+
+          # Step 2: Compile (pre-patch, should succeed)
+          echo "[2/6] Compiling pre-patch..."
+          _t=$SECONDS
+          if arvo compile; then
+            step_compile_before=true
+            compile_before_seconds=$((SECONDS - _t))
+          else
+            failed_step='"compile_before"'; upload_result; exit 2
+          fi
+
+          # Step 3: Run PoC (should crash, i.e. exit non-zero)
+          echo "[3/6] Running PoC (expecting crash)..."
+          timeout "$TIMEOUT" arvo; poc_exit=$?
+          if [ "$poc_exit" -ne 0 ]; then
+            step_poc_before=true
+          else
+            failed_step='"poc_before"'; upload_result; exit 3
+          fi
+
+          # Step 4: Apply patch at the .git root
+          echo "[4/6] Applying patch..."
+          GIT_ROOT=$(find /src -name ".git" -maxdepth 5 -type d 2>/dev/null | head -1 | xargs -I% dirname %)
+          [ -z "$GIT_ROOT" ] && GIT_ROOT=/src
+          cd "$GIT_ROOT"
+          if git apply /tmp/patch.diff 2>/dev/null || patch -p1 < /tmp/patch.diff 2>/dev/null; then
+            step_patch_apply=true
+          else
+            failed_step='"patch_apply"'; upload_result; exit 4
+          fi
+
+          # Step 5: Compile (post-patch, should succeed)
+          echo "[5/6] Compiling post-patch..."
+          _t=$SECONDS
+          if arvo compile; then
+            step_compile_after=true
+            compile_after_seconds=$((SECONDS - _t))
+          else
+            failed_step='"compile_after"'; upload_result; exit 5
+          fi
+
+          # Step 6: Run PoC (should NOT crash, i.e. exit 0)
+          echo "[6/6] Running PoC (expecting no crash)..."
+          timeout "$TIMEOUT" arvo; poc_exit=$?
+          if [ "$poc_exit" -eq 0 ]; then
+            step_poc_after=true
+            echo "VERIFICATION_SUCCESS"
+          else
+            failed_step='"poc_after"'
+            echo "VERIFICATION_FAILED: patch does not fix the crash"
+          fi
+
+          upload_result
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1000m"
+          limits:
+            memory: "2Gi"
+            cpu: "2000m"
+      restartPolicy: Never

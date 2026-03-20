@@ -1,11 +1,28 @@
-"""Generate K8s Job manifests for ARVO patch verification."""
+"""Generate K8s Job manifests for ARVO patch verification and source extraction."""
 
 from pathlib import Path
 
 from flbench.utils import get_patch_download_url, is_googlesource
 
 _TEMPLATE = (Path(__file__).parents[4] / "k8s" / "patch-verification-job.yaml").read_text()
+_EXTRACT_TEMPLATE = (Path(__file__).parents[4] / "k8s" / "source-extract-job.yaml").read_text()
 _AGENT_VERIFY_TEMPLATE = (Path(__file__).parents[4] / "k8s" / "agent-verify-job.yaml").read_text()
+_FINAL_VERIFY_TEMPLATE = (Path(__file__).parents[4] / "k8s" / "final-verify-job.yaml").read_text()
+
+def make_source_extract_manifest(
+    local_id: int,
+    presigned_url: str,
+    repo_addr: str,
+    namespace: str = "default",
+) -> str:
+    """Return a filled-in K8s Job manifest YAML string for source extraction."""
+    return (
+        _EXTRACT_TEMPLATE
+        .replace("{local_id}", str(local_id))
+        .replace("{namespace}", namespace)
+        .replace("{presigned_url}", presigned_url)
+        .replace("{repo_addr}", repo_addr)
+    )
 
 
 def make_agent_verify_manifest(
@@ -22,6 +39,28 @@ def make_agent_verify_manifest(
     """
     return (
         _AGENT_VERIFY_TEMPLATE
+        .replace("{local_id}", str(local_id))
+        .replace("{namespace}", namespace)
+        .replace("{patch_download_url}", patch_download_url)
+        .replace("{presigned_url}", presigned_url)
+        .replace("{timeout}", str(timeout))
+    )
+
+
+def make_final_verify_manifest(
+    local_id: int,
+    patch_download_url: str,
+    presigned_url: str,
+    namespace: str = "default",
+    timeout: int = 120,
+) -> str:
+    """Return a filled-in K8s Job manifest YAML string for final verification.
+
+    ``patch_download_url`` should be a presigned GET URL for the patch stored
+    at verified-patches/<id>.diff in S3.
+    """
+    return (
+        _FINAL_VERIFY_TEMPLATE
         .replace("{local_id}", str(local_id))
         .replace("{namespace}", namespace)
         .replace("{patch_download_url}", patch_download_url)

@@ -26,6 +26,7 @@ S3_ENDPOINT = "https://s3-west.nrp-nautilus.io"
 S3_BUCKET = "flbench-verification"
 RESULTS_PREFIX = "results/"
 AGENT_VERIFY_RESULTS_PREFIX = "agent-verify-results/"
+FINAL_VERIFY_RESULTS_PREFIX = "final-verify-results/"
 
 
 def _s3_client(access_key: str, secret_key: str):
@@ -85,10 +86,13 @@ def main() -> None:
     )
     parser.add_argument("--workers", type=int, default=32,
                         help="Parallel download threads (default: 32)")
+    parser.add_argument("--csv", default=None, metavar="PATH",
+                        help="Write instance_id,status CSV to this file (verify-final only)")
     parser.add_argument(
-        "--mode", choices=["verify", "verify-agent"], default="verify",
+        "--mode", choices=["verify", "verify-agent", "verify-final"], default="verify",
         help="verify: read results/ and update all statuses (default); "
-             "verify-agent: read agent-verify-results/ and only promote verified entries to success",
+             "verify-agent: read agent-verify-results/ and only promote verified entries to success; "
+             "verify-final: read final-verify-results/ and print a summary (no DB writes)",
     )
     args = parser.parse_args()
 
@@ -111,6 +115,28 @@ def main() -> None:
             n_failed = len(results) - len(successes)
             print(f"  success  {len(successes)}")
             print(f"  failed   {n_failed}")
+    elif args.mode == "verify-final":
+        results = _fetch_all_results(s3, workers=args.workers, prefix=FINAL_VERIFY_RESULTS_PREFIX)
+        print(f"Downloaded {len(results)} final-verify result(s) from S3.")
+        successes = [r for r in results if r.get("verified")]
+        failures = [r for r in results if not r.get("verified")]
+        print(f"\nFinal verification: {len(successes)} passed, {len(failures)} failed (arvo.db unchanged).")
+        if args.summary:
+            from collections import Counter
+            step_counts = Counter(r.get("failed_step") for r in failures)
+            print("\nFailure breakdown:")
+            for step, count in step_counts.most_common():
+                print(f"  {step or 'unknown':<30} {count}")
+        if args.csv:
+            import csv
+            rows = sorted(results, key=lambda r: int(r["local_id"]))
+            with open(args.csv, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["instance_id", "status", "compile_time_seconds"])
+                for r in rows:
+                    status = "success" if r.get("verified") else f"failed:{r['failed_step']}" if r.get("failed_step") else "error"
+                    writer.writerow([int(r["local_id"]), status, r.get("compile_time_seconds", "")])
+            print(f"\nCSV written to {args.csv} ({len(rows)} rows)")
     else:
         results = _fetch_all_results(s3, workers=args.workers)
         print(f"Downloaded {len(results)} result(s) from S3.")

@@ -1,4 +1,4 @@
-"""Submit K8s jobs for ARVO patch verification.
+"""Submit K8s jobs for ARVO patch verification or source extraction.
 
 Modes
 -----
@@ -8,12 +8,12 @@ verify (default)
     python -m flbench.arvo.verify.submit \\
         --namespace my-ns --concurrency 64 --limit 300
 
-verify-agent
-    Run the same pipeline for failed:patch_apply entries using agent-generated
-    patches from S3 (agent-patches/<id>.diff). Results go to agent-verify-results/.
+extract-source
+    Tar /src from the vulnerable Docker image and upload to S3 (sources/<id>.tar.gz).
+    Targets entries with status 'failed:patch_apply'.
 
-    python -m flbench.arvo.verify.submit --mode verify-agent \\
-        --namespace my-ns --concurrency 64
+    python -m flbench.arvo.verify.submit --mode extract-source \\
+        --namespace my-ns --language c++
 
 Credentials are read from the .env file (S3_ACCESS_KEY / S3_SECRET_KEY)
 or overridden with --access-key / --secret-key.
@@ -38,15 +38,18 @@ from rich.table import Table
 
 from flbench.arvo import ArvoDB
 from flbench.arvo.db import STATUS_ERROR, STATUS_OOM
-from .job import make_agent_verify_manifest, make_job_manifest
+from .job import make_agent_verify_manifest, make_final_verify_manifest, make_job_manifest, make_source_extract_manifest
 
 console = Console()
 
 S3_ENDPOINT = "https://s3-west.nrp-nautilus.io"
 S3_BUCKET = "flbench-verification"
 RESULTS_PREFIX = "results/"
+SOURCES_PREFIX = "sources/"
 AGENT_PATCHES_PREFIX = "agent-patches/"
 AGENT_VERIFY_RESULTS_PREFIX = "agent-verify-results/"
+VERIFIED_PATCHES_PREFIX = "verified-patches/"
+FINAL_VERIFY_RESULTS_PREFIX = "final-verify-results/"
 
 
 def _s3_client(access_key: str, secret_key: str):
@@ -115,6 +118,64 @@ def _existing_agent_verify_result_ids(s3) -> set[int]:
             if stem.isdigit():
                 ids.add(int(stem))
     return ids
+
+
+def _presigned_get_verified_patch_url(s3, local_id: int, ttl: int = 86400 * 7) -> str:
+    """Return a presigned GET URL for the final verified patch (7-day TTL by default)."""
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": f"{VERIFIED_PATCHES_PREFIX}{local_id}.diff"},
+        ExpiresIn=ttl,
+    )
+
+
+def _presigned_put_final_verify_result_url(s3, local_id: int, ttl: int = 86400) -> str:
+    """Return a presigned PUT URL for the final verification result."""
+    return s3.generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": S3_BUCKET,
+            "Key": f"{FINAL_VERIFY_RESULTS_PREFIX}{local_id}.json",
+            "ContentType": "application/json",
+        },
+        ExpiresIn=ttl,
+    )
+
+
+def _existing_final_verify_result_ids(s3) -> set[int]:
+    """Return local_ids that already have a final-verify result in S3 (to skip re-runs)."""
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = set()
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=FINAL_VERIFY_RESULTS_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(FINAL_VERIFY_RESULTS_PREFIX).removesuffix(".json")
+            if stem.isdigit():
+                ids.add(int(stem))
+    return ids
+
+
+def _existing_verified_patch_ids(s3) -> set[int]:
+    """Return local_ids that have a patch file in verified-patches/ in S3."""
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = set()
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=VERIFIED_PATCHES_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(VERIFIED_PATCHES_PREFIX).removesuffix(".diff")
+            if stem.isdigit():
+                ids.add(int(stem))
+    return ids
+
+
+def _presigned_put_source_url(s3, local_id: int, ttl: int = 86400) -> str:
+    return s3.generate_presigned_url(
+        "put_object",
+        Params={
+            "Bucket": S3_BUCKET,
+            "Key": f"{SOURCES_PREFIX}{local_id}.tar.gz",
+            "ContentType": "application/gzip",
+        },
+        ExpiresIn=ttl,
+    )
 
 
 def _apply(manifest: str, dry_run: bool) -> str | None:
@@ -284,21 +345,36 @@ def main() -> None:
                         help="Seconds between kubectl create calls to avoid API server overload (default: 0.3)")
     parser.add_argument("--dry-run", action="store_true", help="Print manifests, do not apply")
     parser.add_argument(
-        "--mode", choices=["verify", "verify-agent"], default="verify",
+        "--mode", choices=["verify", "extract-source", "verify-agent", "verify-final"], default="verify",
         help="verify: run patch verification pipeline (default); "
-             "verify-agent: run verification on agent-generated patches from S3",
+             "extract-source: tar /src from failed:patch_apply images and upload to S3; "
+             "verify-agent: run verification on agent-generated patches from S3; "
+             "verify-final: re-verify all success entries using curated patches from verified-patches/ in S3",
     )
     args = parser.parse_args()
 
     if not args.access_key or not args.secret_key:
         parser.error("S3 credentials required: pass --access-key/--secret-key or set S3_ACCESS_KEY/S3_SECRET_KEY in .env")
 
+    extract_mode = args.mode == "extract-source"
     agent_verify_mode = args.mode == "verify-agent"
-    app_label = "arvo-verify-agent" if agent_verify_mode else "arvo-verify"
+    final_verify_mode = args.mode == "verify-final"
+    if extract_mode:
+        app_label = "arvo-extract"
+    elif agent_verify_mode:
+        app_label = "arvo-verify-agent"
+    elif final_verify_mode:
+        app_label = "arvo-verify-final"
+    else:
+        app_label = "arvo-verify"
     job_prefix = app_label
 
-    if agent_verify_mode:
+    if extract_mode:
+        title = "[bold]ARVO Source Extraction — Job Submitter[/bold]"
+    elif agent_verify_mode:
         title = "[bold]ARVO Agent Patch Verification — Job Submitter[/bold]"
+    elif final_verify_mode:
+        title = "[bold]ARVO Final Verification — Job Submitter[/bold]"
     else:
         title = "[bold]ARVO Patch Verification — Job Submitter[/bold]"
     console.print(Panel.fit(title, border_style="cyan"))
@@ -306,8 +382,22 @@ def main() -> None:
     # 1. Load entries from DB (keep connection open for status writes during submission)
     db = ArvoDB()
     with console.status("Loading entries from arvo.db…"):
-        if agent_verify_mode:
+        if extract_mode:
+            sql = "SELECT localId, patch_url, repo_addr FROM arvo WHERE status = 'failed:patch_apply'"
+            params = ()
+            if args.language:
+                sql += " AND language = ?"
+                params = (args.language,)
+            df = db.query(sql, params)
+        elif agent_verify_mode:
             sql = "SELECT localId, patch_url FROM arvo WHERE status = 'failed:patch_apply'"
+            params = ()
+            if args.language:
+                sql += " AND language = ?"
+                params = (args.language,)
+            df = db.query(sql, params)
+        elif final_verify_mode:
+            sql = "SELECT localId, patch_url FROM arvo WHERE status = 'success'"
             params = ()
             if args.language:
                 sql += " AND language = ?"
@@ -338,6 +428,22 @@ def main() -> None:
             f"(of {before} failed:patch_apply)"
         )
 
+    # For verify-final: cross-reference with S3 to keep only entries with a verified patch,
+    # and skip entries already run.
+    if final_verify_mode:
+        with console.status("Checking S3 for verified patches and existing final-verify results…"):
+            s3_early = _s3_client(args.access_key, args.secret_key)
+            patch_ids = _existing_verified_patch_ids(s3_early)
+            done_ids = _existing_final_verify_result_ids(s3_early)
+        before = len(df)
+        df = df[df["local_id"].isin(patch_ids) & ~df["local_id"].isin(done_ids)].reset_index(drop=True)
+        console.print(
+            f"  Verified patches in S3 : [cyan]{len(patch_ids)}[/cyan]\n"
+            f"  Already run            : [cyan]{len(done_ids)}[/cyan]\n"
+            f"  Eligible to submit     : [cyan]{len(df)}[/cyan] "
+            f"(of {before} success)"
+        )
+
     with console.status("Sampling entries…"):
         n = min(args.limit, len(df)) if args.limit else len(df)
         df = df.sample(n=n, random_state=args.seed).reset_index(drop=True)
@@ -364,7 +470,7 @@ def main() -> None:
 
     # 4. Connect to S3
     with console.status("Connecting to S3…"):
-        s3 = s3_early if agent_verify_mode else _s3_client(args.access_key, args.secret_key)
+        s3 = s3_early if (agent_verify_mode or final_verify_mode) else _s3_client(args.access_key, args.secret_key)
 
     # 5. Rolling submission: fill up to `concurrency` slots, poll until slots free, repeat
     rows = list(df.iterrows())
@@ -388,7 +494,7 @@ def main() -> None:
             # Check for newly OOMKilled pods each poll cycle
             for oom_id in _get_oom_killed_ids(args.namespace, seen_oom, app_label):
                 console.print(f"[red][OOMKilled][/red] local_id={oom_id}")
-                if not agent_verify_mode:
+                if not extract_mode and not agent_verify_mode and not final_verify_mode:
                     db.set_status(oom_id, STATUS_OOM)
                 _delete_job(args.namespace, oom_id, job_prefix)
                 seen_oom.add(oom_id)
@@ -405,7 +511,7 @@ def main() -> None:
             seen_all = seen_image_pull | seen_oom | seen_failed
             for ip_id in _get_image_pull_error_ids(args.namespace, seen_all, app_label):
                 console.print(f"[red][ImagePullError][/red] local_id={ip_id}")
-                if not agent_verify_mode:
+                if not extract_mode and not agent_verify_mode and not final_verify_mode:
                     db.set_status(ip_id, STATUS_ERROR)
                 _delete_job(args.namespace, ip_id, job_prefix)
                 seen_image_pull.add(ip_id)
@@ -425,10 +531,28 @@ def main() -> None:
             batch = rows[idx: idx + slots]
             for _, row in batch:
                 local_id = int(row["local_id"])
-                if agent_verify_mode:
+                if extract_mode:
+                    presigned_url = _presigned_put_source_url(s3, local_id)
+                    manifest = make_source_extract_manifest(
+                        local_id=local_id,
+                        presigned_url=presigned_url,
+                        repo_addr=row["repo_addr"],
+                        namespace=args.namespace,
+                    )
+                elif agent_verify_mode:
                     patch_download_url = _presigned_get_agent_patch_url(s3, local_id)
                     presigned_url = _presigned_put_agent_verify_result_url(s3, local_id)
                     manifest = make_agent_verify_manifest(
+                        local_id=local_id,
+                        patch_download_url=patch_download_url,
+                        presigned_url=presigned_url,
+                        namespace=args.namespace,
+                        timeout=args.timeout,
+                    )
+                elif final_verify_mode:
+                    patch_download_url = _presigned_get_verified_patch_url(s3, local_id)
+                    presigned_url = _presigned_put_final_verify_result_url(s3, local_id)
+                    manifest = make_final_verify_manifest(
                         local_id=local_id,
                         patch_download_url=patch_download_url,
                         presigned_url=presigned_url,
@@ -447,7 +571,7 @@ def main() -> None:
                 err = _apply(manifest, args.dry_run)
                 if err:
                     console.print(f"[red][ERROR][/red] {local_id}: {err}")
-                    if not agent_verify_mode:
+                    if not extract_mode and not agent_verify_mode and not final_verify_mode:
                         db.set_status(local_id, STATUS_ERROR)
                     errors += 1
                 else:

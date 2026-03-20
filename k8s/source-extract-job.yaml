@@ -1,0 +1,81 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arvo-extract-{local_id}
+  namespace: {namespace}
+  labels:
+    app: arvo-extract
+    local-id: "{local_id}"
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 60
+  template:
+    metadata:
+      labels:
+        app: arvo-extract
+        local-id: "{local_id}"
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 2
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: arvo-extract
+      containers:
+      - name: extractor
+        image: n132/arvo:{local_id}-vul
+        env:
+        - name: LOCAL_ID
+          value: "{local_id}"
+        - name: PRESIGNED_URL
+          value: "{presigned_url}"
+        - name: REPO_ADDR
+          value: "{repo_addr}"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -u
+          apt-get install -y -q wget 2>/dev/null || true
+
+          # Normalize a git URL to "host/path" (strip protocol and trailing .git)
+          normalize_url() { echo "$1" | sed 's|.*://||; s|\.git$||; s|/$||'; }
+          REPO_KEY=$(normalize_url "$REPO_ADDR")
+
+          # Find the git repo whose remote matches repo_addr, fall back to first .git found
+          SRC_DIR=""
+          for d in $(find /src -name ".git" -maxdepth 4 -type d 2>/dev/null | xargs -I% dirname %); do
+            remote=$(git -C "$d" remote get-url origin 2>/dev/null || true)
+            if [ "$(normalize_url "$remote")" = "$REPO_KEY" ]; then
+              SRC_DIR="$d"
+              break
+            fi
+          done
+          [ -z "$SRC_DIR" ] && SRC_DIR=$(find /src -name ".git" -maxdepth 5 -type d 2>/dev/null | head -1 | xargs -I% dirname %)
+          if [ -z "$SRC_DIR" ]; then
+            echo "[ERROR] Could not find source directory for $REPO_ADDR"
+            exit 1
+          fi
+          echo "Source root: $SRC_DIR"
+
+          # Remove build artifacts to shrink the archive
+          git -C "$SRC_DIR" clean -fdx
+
+          # Tar the source tree and upload to S3
+          tar -czf /tmp/source.tar.gz -C "$(dirname "$SRC_DIR")" "$(basename "$SRC_DIR")"
+          wget -q -O /dev/null \
+            --method=PUT \
+            --header="Content-Type: application/gzip" \
+            --body-file=/tmp/source.tar.gz \
+            "$PRESIGNED_URL" \
+            && echo "SOURCE_UPLOAD_SUCCESS" \
+            || { echo "[ERROR] S3 upload failed"; exit 1; }
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+      restartPolicy: Never
