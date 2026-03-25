@@ -27,6 +27,7 @@ S3_BUCKET = "flbench-verification"
 RESULTS_PREFIX = "results/"
 AGENT_VERIFY_RESULTS_PREFIX = "agent-verify-results/"
 FINAL_VERIFY_RESULTS_PREFIX = "final-verify-results/"
+CLEAN_VERIFY_RESULTS_PREFIX = "clean-verify-results/"
 
 
 def _s3_client(access_key: str, secret_key: str):
@@ -89,10 +90,11 @@ def main() -> None:
     parser.add_argument("--csv", default=None, metavar="PATH",
                         help="Write instance_id,status CSV to this file (verify-final only)")
     parser.add_argument(
-        "--mode", choices=["verify", "verify-agent", "verify-final"], default="verify",
+        "--mode", choices=["verify", "verify-agent", "verify-final", "verify-clean"], default="verify",
         help="verify: read results/ and update all statuses (default); "
              "verify-agent: read agent-verify-results/ and only promote verified entries to success; "
-             "verify-final: read final-verify-results/ and print a summary (no DB writes)",
+             "verify-final: read final-verify-results/ and print a summary (no DB writes); "
+             "verify-clean: read clean-verify-results/ and print a summary (no DB writes)",
     )
     args = parser.parse_args()
 
@@ -115,12 +117,14 @@ def main() -> None:
             n_failed = len(results) - len(successes)
             print(f"  success  {len(successes)}")
             print(f"  failed   {n_failed}")
-    elif args.mode == "verify-final":
-        results = _fetch_all_results(s3, workers=args.workers, prefix=FINAL_VERIFY_RESULTS_PREFIX)
-        print(f"Downloaded {len(results)} final-verify result(s) from S3.")
+    elif args.mode in ("verify-final", "verify-clean"):
+        prefix = FINAL_VERIFY_RESULTS_PREFIX if args.mode == "verify-final" else CLEAN_VERIFY_RESULTS_PREFIX
+        label = "final" if args.mode == "verify-final" else "clean"
+        results = _fetch_all_results(s3, workers=args.workers, prefix=prefix)
+        print(f"Downloaded {len(results)} {label}-verify result(s) from S3.")
         successes = [r for r in results if r.get("verified")]
         failures = [r for r in results if not r.get("verified")]
-        print(f"\nFinal verification: {len(successes)} passed, {len(failures)} failed (arvo.db unchanged).")
+        print(f"\n{label.capitalize()} verification: {len(successes)} passed, {len(failures)} failed (arvo.db unchanged).")
         if args.summary:
             from collections import Counter
             step_counts = Counter(r.get("failed_step") for r in failures)

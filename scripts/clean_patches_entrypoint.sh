@@ -56,33 +56,42 @@ if [ -z "$PATCH_KEY" ]; then
 fi
 echo "[clean] Patch key: $PATCH_KEY"
 
+# Build the noise hint if categories were provided.
+NOISE_HINT=""
+if [ -n "${NOISE_CATEGORIES:-}" ]; then
+    NOISE_HINT="This patch is known to contain the following types of non-core changes: ${NOISE_CATEGORIES}. Be sure to strip all of them."
+fi
+
 # Run the agent.
 cd /workspace
-opencode run "$(cat << 'PROMPT'
+opencode run "$(cat << PROMPT
 You are given a patch file at /workspace/patch.diff. Produce a clean, minimal version that captures only the core security fix, and a JSON summary of the fix.
+${NOISE_HINT}
 
 Steps:
 1. Read /workspace/patch.diff carefully.
-2. Identify which changes are the actual security fix (logic changes in core source files).
-3. Strip all of the following from the patch:
+2. Assess whether the patch is already minimal and clean (contains only the core security fix with no comments, docs, fuzzers, tests, or build-config noise). If so, copy the original patch to /output/clean.diff unchanged, write /output/summary.json, and stop — do not rewrite anything unnecessarily.
+3. Otherwise, strip all of the following from the patch:
    - Changes to comment-only lines (lines starting with //, #, *, /*, */)
    - Changes to documentation files (*.md, *.rst, *.txt, docs/, README*)
    - Changes to fuzzer harness files (any file with "fuzzer", "fuzz_", "_fuzz" in its name or path, or inside a fuzz/ directory)
    - Changes to test files (*_test.*, test_*.*, tests/)
    - Changes to build or configuration files (CMakeLists.txt, Makefile, *.cmake, *.in, configure*, *.m4)
    - Hunks that only change whitespace or formatting with no logic difference
-4. Write the filtered result as a valid unified diff to /output/clean.diff.
+4. IMPORTANT: Keep ALL meaningful code changes, including:
+   - Call-site changes: if a function is being refactored or renamed in this patch, keep every hunk that adds, removes, or moves calls to that function at its call sites — those are part of the fix, not noise.
+   - Any logic change that prevents incorrect behaviour (e.g. removing a dangerous function call, adding a guard, reordering operations).
+5. Write the filtered result as a valid unified diff to /output/clean.diff.
    - Keep all file headers (--- / +++ lines) for files that still have hunks.
    - If a file has no remaining hunks after filtering, omit it entirely.
    - If nothing remains after filtering, copy the original patch unchanged.
-5. Write /output/summary.json with exactly two fields:
+   - CRITICAL: copy every context line (lines starting with a space) exactly as they appear in the original patch — do not add, remove, or alter them. The patch tool uses context lines to locate where to apply each hunk; any change will cause the patch to fail.
+6. Write /output/summary.json with exactly one field:
    - "summary": a single sentence describing what the patch fixes (e.g. "Fix buffer overflow in HTTP header parser by bounds-checking the length field.")
-   - "issues": a comma-separated list of the specific code problems resolved (e.g. "buffer overflow, missing bounds check, use-after-free")
 
 Example summary.json:
 {
-  "summary": "Fix heap buffer overflow in PNG decoder by validating chunk length before allocation.",
-  "issues": "heap buffer overflow, missing length validation, out-of-bounds write"
+  "summary": "Fix heap buffer overflow in PNG decoder by validating chunk length before allocation."
 }
 PROMPT
 )" || true
@@ -105,7 +114,7 @@ open('$SUMMARY', 'w').write(json.dumps(data, indent=2))
 else
     python3 -c "
 import json, sys
-open('$SUMMARY', 'w').write(json.dumps({'summary': '', 'issues': '', 'patch_key': sys.argv[1]}, indent=2))
+open('$SUMMARY', 'w').write(json.dumps({'summary': '', 'patch_key': sys.argv[1]}, indent=2))
 " "$PATCH_KEY"
 fi
 

@@ -27,7 +27,8 @@ from rich.table import Table
 
 S3_ENDPOINT = "https://s3-west.nrp-nautilus.io"
 S3_BUCKET = "flbench-verification"
-RESULTS_PREFIX = "agent-results/"
+RESULTS_PREFIX_FIX = "agent-results/"
+RESULTS_PREFIX_CLEAN = "clean-results/"
 
 console = Console()
 
@@ -42,11 +43,11 @@ def _s3_client(access_key: str, secret_key: str):
     )
 
 
-def _fetch_all_results(s3, workers: int = 32) -> list[dict]:
+def _fetch_all_results(s3, prefix: str, workers: int = 32) -> list[dict]:
     paginator = s3.get_paginator("list_objects_v2")
     keys = [
         obj["Key"]
-        for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=RESULTS_PREFIX)
+        for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=prefix)
         for obj in page.get("Contents", [])
     ]
 
@@ -80,13 +81,17 @@ def main() -> None:
     parser.add_argument("--secret-key", default=os.getenv("S3_SECRET_KEY"))
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--summary", action="store_true", help="Print a summary table")
+    parser.add_argument("--mode", choices=["fix", "clean"], default="fix",
+                        help="fix: collect fix-mode results (agent-results/); "
+                             "clean: collect clean-mode results (clean-results/)")
     args = parser.parse_args()
 
     if not args.access_key or not args.secret_key:
         parser.error("S3 credentials required")
 
+    prefix = RESULTS_PREFIX_CLEAN if args.mode == "clean" else RESULTS_PREFIX_FIX
     s3 = _s3_client(args.access_key, args.secret_key)
-    results = _fetch_all_results(s3, workers=args.workers)
+    results = _fetch_all_results(s3, prefix=prefix, workers=args.workers)
 
     if not results:
         console.print("No agent results found.")

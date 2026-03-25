@@ -23,8 +23,22 @@ flbench-verification/
 │   └── <local_id>.json
 ├── verified-patches/            # Curated patch collection (human + agent)
 │   └── <local_id>.diff
-└── final-verify-results/        # Re-verification results for all success entries
-    └── <local_id>.json
+├── final-verify-results/        # Re-verification results for all success entries
+│   └── <local_id>.json
+├── agent-clean-prompt.md        # LLM agent clean prompt (overwritten each submit run)
+├── agent-clean-entrypoint.sh    # Clean entrypoint script (overwritten each submit run)
+├── clean-patches/               # Noise-stripped patches produced by clean agent
+│   └── <local_id>.diff
+├── clean-results/               # Clean agent run outcome
+│   └── <local_id>.json
+├── clean-verify-results/        # Verification results for clean patches
+│   └── <local_id>.json
+├── workdir-verify-results/      # Probe results confirming /src/{project} as workdir
+│   └── <local_id>.json
+├── eval-logs/                       # Agent run logs
+│   └── <run_id>/<local_id>.log
+└── eval-patches/                # Final evaluated patches (clean + verified by verify-clean)
+    └── <local_id>.diff
 ```
 
 ---
@@ -114,6 +128,52 @@ Schema is identical to `results/<local_id>.json`.
 
 ---
 
+### `clean-patches/<local_id>.diff`
+
+Noise-stripped patch produced by the LLM clean agent. Uploaded by the clean agent container after removing non-security hunks (comments, tests, build config, style) from the verified patch. Input to the `verify-clean` pipeline.
+
+---
+
+### `clean-results/<local_id>.json`
+
+Outcome of a single clean agent run. Uploaded by the clean agent container. Read by `flbench.agent.collect`.
+
+Schema is identical to `agent-results/<local_id>.json`.
+
+---
+
+### `clean-verify-results/<local_id>.json`
+
+Uploaded by K8s jobs running the `verify-clean` pipeline mode (same 6-step process, patch sourced from `clean-patches/`). Read by `flbench.arvo.verify.collect --mode verify-clean` for reporting only — **`arvo.db` is never modified**.
+
+Schema is identical to `results/<local_id>.json`.
+
+---
+
+### `workdir-verify-results/<local_id>.json`
+
+Uploaded by K8s probe jobs (`scripts/verify_workdirs.py`) that confirm whether `/src/{project}` is the correct working directory inside each ARVO container image.
+
+```json
+{
+  "local_id": 42492022,
+  "project": "htslib",
+  "dir_exists": true,
+  "patch_applies": true,
+  "status": "ok"
+}
+```
+
+`status` is one of `ok` (dir exists + patch applies), `patch_fail` (dir exists, patch does not apply), `no_dir` (`/src/{project}` missing), or `error` (download/runtime failure).
+
+---
+
+### `eval-patches/<local_id>.diff`
+
+Final curated dataset of minimal, security-only patches. Copied from `clean-patches/` for all entries where `clean-verify-results/` shows `"verified": true`. This is the primary output of the FLBench pipeline intended for downstream evaluation.
+
+---
+
 ## Credential and Access Model
 
 S3 credentials (`S3_ACCESS_KEY` / `S3_SECRET_KEY`) are kept on the local machine and in `.env`. They **never enter the K8s cluster**. Instead, each submit script generates short-lived presigned URLs (PUT for result upload, GET for patch download) and embeds them directly in the K8s Job manifest. Pods use plain `wget` or `curl` against these URLs — no AWS SDK or credentials required inside the container.
@@ -136,3 +196,7 @@ S3 credentials (`S3_ACCESS_KEY` / `S3_SECRET_KEY`) are kept on the local machine
 | `verify-agent` | `agent-patches/` | `agent-verify-results/` |
 | `verify-final` | `verified-patches/` | `final-verify-results/` |
 | `collect_verified_patches.py` | `agent-patches/` + upstream URLs | `verified-patches/` |
+| `agent --mode clean` | `verified-patches/` | `clean-patches/`, `clean-results/` |
+| `verify-clean` | `clean-patches/` | `clean-verify-results/` |
+| `verify_workdirs.py` | ARVO container images | `workdir-verify-results/` |
+| `upload_clean_patches.py` | `clean-patches/` + `clean-verify-results/` | `eval-patches/` |

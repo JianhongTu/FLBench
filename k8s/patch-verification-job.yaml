@@ -34,6 +34,8 @@ spec:
           value: "{patch_download_url}"
         - name: TIMEOUT
           value: "{timeout}"
+        - name: PROJECT
+          value: "{project}"
         command:
         - /bin/bash
         - -c
@@ -102,14 +104,29 @@ spec:
 
           # Step 4: Apply patch at the .git root
           echo "[4/6] Applying patch..."
-          GIT_ROOT=$(find /src -name ".git" -maxdepth 5 -type d 2>/dev/null | head -1 | xargs -I% dirname %)
-          [ -z "$GIT_ROOT" ] && GIT_ROOT=/src
+          if [ -n "$PROJECT" ] && [ -d "/src/$PROJECT" ]; then
+            GIT_ROOT="/src/$PROJECT"
+          else
+            PATCH_FILE=$(grep "^--- a/" /tmp/patch.diff | head -1 | sed 's|^--- a/||' | grep -v '/dev/null' || true)
+            GIT_ROOT=""
+            if [ -n "$PATCH_FILE" ]; then
+              while IFS= read -r _gitdir; do
+                _repo=$(dirname "$_gitdir")
+                if [ -e "$_repo/$PATCH_FILE" ]; then GIT_ROOT="$_repo"; break; fi
+              done < <(find /src -name ".git" -maxdepth 5 -type d 2>/dev/null)
+            fi
+            [ -z "$GIT_ROOT" ] && GIT_ROOT=$(find /src -name ".git" -maxdepth 5 -type d 2>/dev/null | head -1 | xargs -I% dirname %)
+            [ -z "$GIT_ROOT" ] && GIT_ROOT=/src
+          fi
           cd "$GIT_ROOT"
           if git apply /tmp/patch.diff 2>/dev/null || patch -p1 < /tmp/patch.diff 2>/dev/null; then
             step_patch_apply=true
           else
             failed_step='"patch_apply"'; upload_result; exit 4
           fi
+
+          # Clean build artifacts so the post-patch compile starts from a clean state.
+          git clean -fdx 2>/dev/null || true
 
           # Step 5: Compile (post-patch, should succeed)
           echo "[5/6] Compiling post-patch..."

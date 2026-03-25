@@ -18,7 +18,6 @@ import os
 import pathlib
 import subprocess
 import tempfile
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
@@ -35,6 +34,7 @@ VERIFIED_PATCHES_PREFIX = "verified-patches/"
 
 REPO_ROOT = pathlib.Path(__file__).parents[1]
 OUTPUT_DIR = REPO_ROOT / "clean_patches"
+ASSETS_DIR = REPO_ROOT / "assets"
 ENTRYPOINT = pathlib.Path(__file__).parent / "clean_patches_entrypoint.sh"
 
 console = Console()
@@ -73,12 +73,13 @@ def _presigned_get(s3, local_id: int, ttl: int = 3600) -> str:
 
 def _run_agent(
     local_id: int,
-    patch_url: str,
+    s3,
     agent_image: str,
     model: str,
     base_url: str,
     api_key: str,
     timeout: int,
+    noise_categories: str = "",
 ) -> bool:
     """Run a Docker agent to clean one patch. Returns True on success."""
     out_path = OUTPUT_DIR / f"{local_id}.diff"
@@ -86,31 +87,45 @@ def _run_agent(
     if out_path.exists() and out_path.stat().st_size > 0 and json_path.exists():
         return True  # already done
 
+    # Generate URL just-in-time so it never expires before the container starts.
+    patch_url = _presigned_get(s3, local_id)
+    container_name = f"flbench-clean-{local_id}"
     with tempfile.TemporaryDirectory() as tmpdir:
+        log_file = pathlib.Path(tmpdir) / "container.log"
         cmd = [
-            "docker", "run", "--rm",
+            "docker", "run", "--rm", "--name", container_name,
             "--network=host",
             "-e", f"LOCAL_ID={local_id}",
             "-e", f"PATCH_URL={patch_url}",
             "-e", f"MODEL={model}",
             "-e", f"OPENAI_BASE_URL={base_url}",
             "-e", f"OPENAI_API_KEY={api_key}",
+            "-e", f"NOISE_CATEGORIES={noise_categories}",
             "-v", f"{tmpdir}:/output",
             "-v", f"{ENTRYPOINT}:/entrypoint.sh:ro",
             "--entrypoint", "/bin/bash",
             agent_image,
             "/entrypoint.sh",
         ]
-        try:
-            subprocess.run(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout,
-                check=True,
+        failed = False
+        with open(log_file, "wb") as log_fh:
+            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+            try:
+                proc.wait(timeout=timeout)
+                if proc.returncode != 0:
+                    failed = True
+            except subprocess.TimeoutExpired:
+                # Gracefully stop the container so in-progress writes can flush.
+                subprocess.run(["docker", "stop", "-t", "10", container_name],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                proc.wait()
+                failed = True
+
+        if failed:
+            tag = "TIMEOUT" if proc.returncode is None else f"EXIT {proc.returncode}"
+            (OUTPUT_DIR / f"{local_id}.log").write_text(
+                f"[{tag}]\n{log_file.read_text(errors='replace')}"
             )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
 
         clean_diff = pathlib.Path(tmpdir) / "clean.diff"
         if clean_diff.exists() and clean_diff.stat().st_size > 0:
@@ -131,8 +146,8 @@ def main() -> None:
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL"))
     parser.add_argument("--model", default=os.getenv("MODEL", "minimax-m2"))
     parser.add_argument("--agent-image", default="tovitu/flbench-agent:latest")
-    parser.add_argument("--workers", type=int, default=4, help="Parallel Docker containers (default: 4)")
-    parser.add_argument("--timeout", type=int, default=300, help="Per-patch timeout in seconds (default: 300)")
+    parser.add_argument("--workers", type=int, default=12, help="Parallel Docker containers (default: 4)")
+    parser.add_argument("--timeout", type=int, default=600, help="Per-patch timeout in seconds (default: 600)")
     parser.add_argument("--limit", type=int, default=None, help="Process at most N patches")
     args = parser.parse_args()
 
@@ -142,6 +157,23 @@ def main() -> None:
             parser.error(f"{name} is required (or set in .env)")
 
     OUTPUT_DIR.mkdir(exist_ok=True)
+
+    # Load noise categories from categorization run (optional — safe if missing).
+    categories_map: dict[int, str] = {}
+    categories_file = ASSETS_DIR / "patch_categories.json"
+    if categories_file.exists():
+        try:
+            cat_data = json.loads(categories_file.read_text())
+            for entry in cat_data.get("entries", []):
+                lid = entry.get("local_id")
+                cats = entry.get("categories", [])
+                if lid is not None and cats:
+                    categories_map[int(lid)] = ", ".join(cats)
+            console.print(f"Loaded noise categories for [bold]{len(categories_map)}[/bold] patches.")
+        except Exception as e:
+            console.print(f"[yellow][WARN][/yellow] Could not load patch_categories.json: {e}")
+    else:
+        console.print("[dim]No patch_categories.json found — running without noise hints.[/dim]")
 
     s3 = _s3_client(args.access_key, args.secret_key)
 
@@ -155,9 +187,6 @@ def main() -> None:
     if already_done:
         console.print(f"[dim]{already_done} already cleaned — skipping.[/dim]")
 
-    console.print("Generating presigned URLs...")
-    jobs = [(local_id, _presigned_get(s3, local_id)) for local_id in ids]
-
     success = 0
     failed = 0
     progress = Progress(
@@ -167,14 +196,15 @@ def main() -> None:
         TimeElapsedColumn(),
     )
     with progress:
-        task = progress.add_task("Cleaning patches…", total=len(jobs))
+        task = progress.add_task("Cleaning patches…", total=len(ids))
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             futures = {
                 pool.submit(
-                    _run_agent, local_id, url,
+                    _run_agent, local_id, s3,
                     args.agent_image, args.model, args.base_url, args.api_key, args.timeout,
+                    categories_map.get(local_id, ""),
                 ): local_id
-                for local_id, url in jobs
+                for local_id in ids
             }
             for future in as_completed(futures):
                 local_id = futures[future]
@@ -195,7 +225,6 @@ def main() -> None:
     # patch_key is written by the entrypoint: git commit hash if available,
     # otherwise sha256 of the original patch file. Always stable (pre-LLM).
     entries = []
-    issue_counter: Counter = Counter()
     seen_keys: set[str] = set()
     n_duplicates = 0
     for json_path in sorted(p for p in OUTPUT_DIR.glob("*.json") if p.name != "results.json"):
@@ -210,21 +239,16 @@ def main() -> None:
             continue
         if patch_key:
             seen_keys.add(patch_key)
-        entries.append({"local_id": local_id, "summary": data.get("summary", ""), "issues": data.get("issues", "")})
-        for issue in data.get("issues", "").split(","):
-            issue = issue.strip()
-            if issue:
-                issue_counter[issue] += 1
+        entries.append({"local_id": local_id, "summary": data.get("summary", "")})
 
     results = {
         "total": len(entries),
         "duplicates_dropped": n_duplicates,
-        "issue_counts": dict(issue_counter.most_common()),
         "entries": entries,
     }
     results_path = OUTPUT_DIR / "results.json"
     results_path.write_text(json.dumps(results, indent=2))
-    console.print(f"Results: {results_path} ({len(entries)} entries, {n_duplicates} duplicates dropped, {len(issue_counter)} distinct issues)")
+    console.print(f"Results: {results_path} ({len(entries)} entries, {n_duplicates} duplicates dropped)")
     console.print(f"Output: {OUTPUT_DIR}/")
 
 

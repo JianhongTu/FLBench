@@ -63,7 +63,13 @@ flbench-verification/
 ├── verified-patches/           # curated collection of all verified patches
 │   ├── 40096184.diff           # (human or agent, named by local_id)
 │   └── ...
-└── final-verify-results/       # verify-final results
+├── clean-patches/                 # LLM-cleaned patches (from flbench.agent clean pipeline)
+│   ├── 40096184.diff
+│   └── ...
+├── clean-verify-results/          # verify-clean results
+│   ├── 40096184.json
+│   └── ...
+└── final-verify-results/          # verify-final results
     ├── 40096184.json
     └── ...
 ```
@@ -127,7 +133,26 @@ python -m flbench.arvo.verify.collect \
     --summary
 ```
 
-### Mode 4: Source extraction (`failed:patch_apply` entries)
+### Mode 4: Clean-patch verification (`success` entries with LLM-cleaned patches)
+
+Runs the same 6-step pipeline but downloads the patch from `clean-patches/<id>.diff`
+in S3 (noise-stripped patches produced by the `flbench.agent` clean pipeline).
+Results go to `clean-verify-results/` for inspection. **arvo.db is not modified.**
+
+```bash
+# Submit clean-patch verification jobs
+python -m flbench.arvo.verify.submit \
+    --mode verify-clean \
+    --namespace wang-research-lab \
+    --concurrency 64
+
+# Collect results and print summary
+python -m flbench.arvo.verify.collect \
+    --mode verify-clean \
+    --summary
+```
+
+### Mode 5: Source extraction (`failed:patch_apply` entries)
 
 Tars `/src` from the vulnerable Docker image and uploads it to `sources/<id>.tar.gz` in S3.
 Useful for offline inspection or feeding source context to other tools.
@@ -146,7 +171,7 @@ No corresponding `collect` step — the tarballs land in S3 directly.
 ```
 verify/
 ├── __init__.py
-├── job.py       # manifest generators for all four modes
+├── job.py       # manifest generators for all five modes
 ├── submit.py    # CLI: select entries → presign URLs → kubectl apply
 └── collect.py   # CLI: download S3 results → update arvo.db / print summary
 
@@ -154,5 +179,6 @@ k8s/             # K8s Job YAML templates (repo root)
 ├── patch-verification-job.yaml   # mode: verify
 ├── agent-verify-job.yaml         # mode: verify-agent
 ├── final-verify-job.yaml         # mode: verify-final
+├── clean-verify-job.yaml         # mode: verify-clean
 └── source-extract-job.yaml       # mode: extract-source
 ```

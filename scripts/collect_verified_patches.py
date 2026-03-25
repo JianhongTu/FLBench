@@ -57,18 +57,25 @@ def list_s3_keys(s3, prefix: str) -> set[int]:
     return keys
 
 
-def download_patch(patch_url: str) -> bytes:
+def download_patch(patch_url: str, retries: int = 5) -> bytes:
+    import time
     download_url = get_patch_download_url(patch_url)
-    resp = requests.get(
-        download_url,
-        timeout=30,
-        allow_redirects=True,
-        headers={"User-Agent": "git/2.39.0"},
-    )
-    resp.raise_for_status()
-    if is_googlesource(patch_url):
-        return base64.b64decode(resp.content)
-    return resp.content
+    for attempt in range(retries):
+        resp = requests.get(
+            download_url,
+            timeout=30,
+            allow_redirects=True,
+            headers={"User-Agent": "git/2.39.0"},
+        )
+        if resp.status_code == 429:
+            wait = 2 ** attempt
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        if is_googlesource(patch_url):
+            return base64.b64decode(resp.content)
+        return resp.content
+    resp.raise_for_status()  # raise after exhausting retries
 
 
 def copy_agent_patch(local_id: int, dry_run: bool) -> tuple[int, str]:
@@ -123,7 +130,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry-run", action="store_true", help="Print counts without uploading")
     parser.add_argument("--skip-existing", action="store_true", help="Skip patches already in verified-patches/")
-    parser.add_argument("--workers", type=int, default=32, help="Number of parallel threads (default: 32)")
+    parser.add_argument("--workers", type=int, default=8, help="Number of parallel threads (default: 8)")
     parser.add_argument("--ids", type=int, nargs="+", metavar="ID",
                         help="Re-upload only these specific local_ids (overrides --skip-existing for these)")
     args = parser.parse_args()

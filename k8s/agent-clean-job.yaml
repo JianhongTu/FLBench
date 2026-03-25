@@ -1,0 +1,144 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arvo-clean-{local_id}
+  namespace: {namespace}
+  labels:
+    app: arvo-clean
+    local-id: "{local_id}"
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  activeDeadlineSeconds: {deadline}
+  template:
+    metadata:
+      labels:
+        app: arvo-clean
+        local-id: "{local_id}"
+    spec:
+      topologySpreadConstraints:
+      - maxSkew: 16
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app: arvo-clean
+      volumes:
+      - name: shared
+        emptyDir: {}
+
+      # Copy /src to the shared volume so the agent can read and edit source files.
+      initContainers:
+      - name: source-init
+        image: n132/arvo:{local_id}-vul
+        command:
+        - /bin/bash
+        - -c
+        - |
+          if [ -n "${PROJECT:-}" ] && [ -d "/src/$PROJECT" ]; then
+            cp -a "/src/$PROJECT"/. /shared/src/
+          else
+            cp -a . /shared/src/
+          fi
+          git -C /shared/src clean -fdx 2>/dev/null || true
+          mkdir -p /shared/output
+        env:
+        - name: PROJECT
+          value: "{project}"
+        volumeMounts:
+        - name: shared
+          mountPath: /shared
+
+      containers:
+      # --- Sidecar: exposes health endpoint and exits on shutdown ---
+      - name: sidecar
+        image: n132/arvo:{local_id}-vul
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat > /tmp/server.py << 'PYEOF'
+          import threading
+          from http.server import HTTPServer, BaseHTTPRequestHandler
+
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+
+              def do_GET(self):
+                  if self.path == "/health":
+                      self.send_response(200); self.end_headers()
+                  else:
+                      self.send_response(404); self.end_headers()
+
+              def do_POST(self):
+                  if self.path == "/shutdown":
+                      resp = b'{"exit_code": 0, "output": ""}'
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.send_header("Content-Length", str(len(resp)))
+                      self.end_headers()
+                      self.wfile.write(resp)
+                      threading.Thread(target=self.server.shutdown, daemon=True).start()
+                  else:
+                      self.send_response(404); self.end_headers()
+
+          HTTPServer(("", 8080), Handler).serve_forever()
+          PYEOF
+          python3 /tmp/server.py
+        volumeMounts:
+        - name: shared
+          mountPath: /src
+          subPath: src
+        - name: shared
+          mountPath: /shared/output
+          subPath: output
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+
+      # --- Agent: strips noise from the patch and uploads the clean result ---
+      - name: agent
+        image: {agent_image}
+        imagePullPolicy: Always
+        command: ["/bin/bash", "-c", "wget -q -O /tmp/clean_entrypoint.sh $CLEAN_ENTRYPOINT_URL && bash /tmp/clean_entrypoint.sh"]
+        env:
+        - name: LOCAL_ID
+          value: "{local_id}"
+        - name: PATCH_URL
+          value: "{patch_url}"
+        - name: CLEAN_ENTRYPOINT_URL
+          value: "{entrypoint_url}"
+        - name: PROMPT_URL
+          value: "{prompt_url}"
+        - name: CLEAN_PATCH_PRESIGNED_URL
+          value: "{clean_patch_presigned_url}"
+        - name: RESULT_PRESIGNED_URL
+          value: "{result_presigned_url}"
+        - name: MODEL
+          value: "{model}"
+        - name: OPENAI_BASE_URL
+          value: "{base_url}"
+        - name: OPENAI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: opencode-api-key
+              key: key
+        volumeMounts:
+        - name: shared
+          mountPath: /workspace/src
+          subPath: src
+        - name: shared
+          mountPath: /output
+          subPath: output
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+      restartPolicy: Never

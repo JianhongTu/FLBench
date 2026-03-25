@@ -31,7 +31,7 @@ from rich.prompt import Confirm
 from rich.table import Table
 
 from flbench.arvo import ArvoDB
-from .job import make_agent_manifest
+from .job import make_agent_manifest, make_agent_clean_manifest
 
 console = Console()
 
@@ -40,8 +40,15 @@ S3_BUCKET = "flbench-verification"
 PATCHES_PREFIX = "agent-patches/"
 RESULTS_PREFIX = "agent-results/"
 PROMPT_KEY = "agent-prompt.md"
+CLEAN_PROMPT_KEY = "agent-clean-prompt.md"
+CLEAN_ENTRYPOINT_KEY = "agent-clean-entrypoint.sh"
+VERIFIED_PATCHES_PREFIX = "verified-patches/"
+CLEAN_PATCHES_PREFIX = "clean-patches/"
+CLEAN_RESULTS_PREFIX = "clean-results/"
 
 _DEFAULT_PROMPT = pathlib.Path(__file__).parent / "prompt.md"
+_DEFAULT_CLEAN_PROMPT = pathlib.Path(__file__).parent / "clean_prompt.md"
+_DEFAULT_CLEAN_ENTRYPOINT = pathlib.Path(__file__).parent / "image" / "clean_entrypoint.sh"
 
 
 def _s3_client(access_key: str, secret_key: str):
@@ -63,6 +70,19 @@ def _upload_prompt(s3, prompt_path: pathlib.Path) -> str:
     return s3.generate_presigned_url(
         "get_object",
         Params={"Bucket": S3_BUCKET, "Key": PROMPT_KEY},
+        ExpiresIn=86400,
+    )
+
+
+def _upload_clean_entrypoint(s3, script_path: pathlib.Path) -> str:
+    """Upload clean_entrypoint.sh to S3 and return a presigned GET URL valid for 24h."""
+    s3.put_object(
+        Bucket=S3_BUCKET, Key=CLEAN_ENTRYPOINT_KEY,
+        Body=script_path.read_bytes(), ContentType="text/x-shellscript",
+    )
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": CLEAN_ENTRYPOINT_KEY},
         ExpiresIn=86400,
     )
 
@@ -101,6 +121,37 @@ def _existing_result_ids(s3) -> set[int]:
     return ids
 
 
+def _list_verified_ids(s3) -> list[int]:
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = []
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=VERIFIED_PATCHES_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(VERIFIED_PATCHES_PREFIX).removesuffix(".diff")
+            if stem.isdigit():
+                ids.append(int(stem))
+    return sorted(ids)
+
+
+def _existing_clean_result_ids(s3) -> set[int]:
+    paginator = s3.get_paginator("list_objects_v2")
+    ids = set()
+    for page in paginator.paginate(Bucket=S3_BUCKET, Prefix=CLEAN_RESULTS_PREFIX):
+        for obj in page.get("Contents", []):
+            stem = obj["Key"].removeprefix(CLEAN_RESULTS_PREFIX).removesuffix(".json")
+            if stem.isdigit():
+                ids.add(int(stem))
+    return ids
+
+
+def _presigned_get(s3, prefix: str, local_id: int, suffix: str) -> str:
+    key = f"{prefix}{local_id}{suffix}"
+    return s3.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": S3_BUCKET, "Key": key},
+        ExpiresIn=86400,
+    )
+
+
 def _apply(manifest: str, dry_run: bool) -> str | None:
     if dry_run:
         console.print(manifest)
@@ -125,12 +176,14 @@ def main() -> None:
                         help="Model ID passed as MODEL env var (e.g. minimax-m2)")
     parser.add_argument("--base-url", default=os.getenv("OPENAI_BASE_URL"),
                         help="OpenAI-compatible endpoint base URL (or set OPENAI_BASE_URL in .env)")
-    parser.add_argument("--prompt", type=pathlib.Path, default=_DEFAULT_PROMPT,
-                        help="Path to the prompt markdown file (default: agent/prompt.md)")
+    parser.add_argument("--mode", choices=["fix", "clean"], default="fix",
+                        help="fix: patch failed entries (default); clean: strip noise from verified patches")
+    parser.add_argument("--prompt", type=pathlib.Path, default=None,
+                        help="Path to the prompt markdown file (overrides mode default)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--concurrency", type=int, default=16,
-                        help="Max concurrent agent jobs (default: 16)")
+    parser.add_argument("--concurrency", type=int, default=32,
+                        help="Max concurrent agent jobs (default: 32)")
     parser.add_argument("--poll-interval", type=int, default=30)
     parser.add_argument("--submit-delay", type=float, default=0.3)
     parser.add_argument("--timeout", type=int, default=120,
@@ -146,14 +199,113 @@ def main() -> None:
     if not args.base_url:
         parser.error("OpenAI-compatible base URL required: pass --base-url or set OPENAI_BASE_URL in .env")
 
-    db = ArvoDB()
     s3 = _s3_client(args.access_key, args.secret_key)
 
-    console.print(f"Uploading prompt from [bold]{args.prompt}[/bold]...")
-    prompt_url = _upload_prompt(s3, args.prompt)
+    # -----------------------------------------------------------------------
+    # Clean mode: strip noise from verified patches
+    # -----------------------------------------------------------------------
+    if args.mode == "clean":
+        prompt_path = args.prompt or _DEFAULT_CLEAN_PROMPT
+        console.print(f"Uploading clean prompt from [bold]{prompt_path}[/bold]...")
+        prompt_url = _upload_prompt(s3, prompt_path)
+        console.print(f"Uploading clean entrypoint from [bold]{_DEFAULT_CLEAN_ENTRYPOINT}[/bold]...")
+        entrypoint_url = _upload_clean_entrypoint(s3, _DEFAULT_CLEAN_ENTRYPOINT)
 
+        with console.status("Listing verified patches…"):
+            all_ids = _list_verified_ids(s3)
+        with console.status("Checking existing clean results…"):
+            done_ids = _existing_clean_result_ids(s3)
+
+        db_clean = ArvoDB()
+        project_map = {
+            int(r["local_id"]): r.get("project", "") or ""
+            for _, r in db_clean.query("SELECT localId, project FROM arvo").iterrows()
+        }
+        db_clean.close()
+
+        if args.limit:
+            import random
+            rng = random.Random(args.seed)
+            ids = rng.sample(all_ids, min(args.limit, len(all_ids)))
+        else:
+            ids = [i for i in all_ids if i not in done_ids]
+
+        console.print(f"[bold]{len(all_ids)}[/bold] verified patches, "
+                      f"[cyan]{len(done_ids)}[/cyan] already cleaned, "
+                      f"[bold]{len(ids)}[/bold] remaining.")
+
+        preview = Table(title=f"Clean jobs to submit (showing up to 10 of {len(ids)})")
+        preview.add_column("ARVO ID", style="cyan")
+        for lid in ids[:10]:
+            preview.add_row(str(lid))
+        console.print(preview)
+
+        if not args.dry_run and not Confirm.ask("Submit?"):
+            return
+
+        idx = 0
+        submitted = errors = 0
+        progress = Progress(
+            TextColumn("{task.description}"),
+            BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(),
+        )
+        with progress:
+            task = progress.add_task("Submitting clean jobs…", total=len(ids))
+            while idx < len(ids):
+                active = _count_active(args.namespace, label="app=arvo-clean")
+                slots = args.concurrency - active
+                if slots <= 0:
+                    progress.tasks[task].description = f"Waiting (active={active})…"
+                    time.sleep(args.poll_interval)
+                    continue
+
+                progress.tasks[task].description = "Submitting clean jobs…"
+                for local_id in ids[idx: idx + slots]:
+                    patch_url = _presigned_get(s3, VERIFIED_PATCHES_PREFIX, local_id, ".diff")
+                    clean_patch_presigned = _presigned_put(s3, CLEAN_PATCHES_PREFIX, local_id, ".diff", "text/plain")
+                    result_presigned = _presigned_put(s3, CLEAN_RESULTS_PREFIX, local_id, ".json", "application/json")
+
+                    manifest = make_agent_clean_manifest(
+                        local_id=local_id,
+                        patch_url=patch_url,
+                        prompt_url=prompt_url,
+                        entrypoint_url=entrypoint_url,
+                        clean_patch_presigned_url=clean_patch_presigned,
+                        result_presigned_url=result_presigned,
+                        agent_image=args.agent_image,
+                        model=args.model,
+                        project=project_map.get(local_id, ""),
+                        base_url=args.base_url,
+                        namespace=args.namespace,
+                        deadline=args.deadline,
+                    )
+                    err = _apply(manifest, args.dry_run)
+                    if err:
+                        console.print(f"[red][ERROR][/red] {local_id}: {err}")
+                        errors += 1
+                    else:
+                        submitted += 1
+                    idx += 1
+                    progress.advance(task)
+                    if args.submit_delay and not args.dry_run:
+                        time.sleep(args.submit_delay)
+
+        console.print(Panel(
+            f"Submitted: [green]{submitted}[/green]  Errors: [red]{errors}[/red]",
+            title="Done",
+        ))
+        return
+
+    # -----------------------------------------------------------------------
+    # Fix mode (default): patch failed:patch_apply entries
+    # -----------------------------------------------------------------------
+    prompt_path = args.prompt or _DEFAULT_PROMPT
+    console.print(f"Uploading prompt from [bold]{prompt_path}[/bold]...")
+    prompt_url = _upload_prompt(s3, prompt_path)
+
+    db = ArvoDB()
     df = db.query(
-        "SELECT localId, patch_url FROM arvo WHERE status = 'failed:patch_apply'"
+        "SELECT localId, patch_url, project FROM arvo WHERE status = 'failed:patch_apply'"
         + (f" AND language = '{args.language}'" if args.language else "")
     )
 
@@ -166,11 +318,6 @@ def main() -> None:
 
     n = min(args.limit, len(df)) if args.limit else len(df)
     df = df.sample(n=n, random_state=args.seed).reset_index(drop=True)
-
-    # summary = Table(title="Agent Job Submission")
-    # summary.add_column("Total eligible"); summary.add_column("To submit")
-    # summary.add_row(str(len(df)), str(n))
-    # console.print(summary)
 
     preview = Table(title=f"Jobs to submit (showing up to 10 of {n})")
     preview.add_column("ARVO ID", style="cyan")
@@ -219,6 +366,7 @@ def main() -> None:
                     namespace=args.namespace,
                     timeout=args.timeout,
                     deadline=args.deadline,
+                    project=row.get("project", "") or "",
                 )
                 err = _apply(manifest, args.dry_run)
                 if err:

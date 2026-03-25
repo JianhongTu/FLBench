@@ -29,6 +29,7 @@ _COLUMN_MAP = {
     "language": "language",
     "repo_addr": "repo_addr",
     "submodule_bug": "submodule_bug",
+    "image_workdir": "image_workdir",
 }
 
 # All valid status values
@@ -88,7 +89,7 @@ class ArvoDB:
         self._migrate()
 
     def _migrate(self) -> None:
-        """Add the status column if it does not already exist."""
+        """Add missing columns and tables if they do not already exist."""
         existing = {
             row[1]
             for row in self._conn.execute("PRAGMA table_info(arvo)")
@@ -97,7 +98,29 @@ class ArvoDB:
             self._conn.execute(
                 "ALTER TABLE arvo ADD COLUMN status TEXT DEFAULT 'pending'"
             )
-            self._conn.commit()
+        if "image_workdir" not in existing:
+            self._conn.execute(
+                "ALTER TABLE arvo ADD COLUMN image_workdir TEXT"
+            )
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS eval_runs (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                local_id       INTEGER NOT NULL,
+                run_id         TEXT    NOT NULL,
+                agent          TEXT,
+                model          TEXT,
+                config         TEXT,
+                file_recall    REAL,
+                hunk_recall    REAL,
+                line_recall    REAL,
+                line_precision REAL,
+                line_f1        REAL,
+                iou            REAL,
+                prediction     TEXT,
+                created_at     TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -162,6 +185,78 @@ class ArvoDB:
         self._conn.execute(
             "UPDATE arvo SET status = ?, verified = ? WHERE localId = ?",
             (status, verified, local_id),
+        )
+        self._conn.commit()
+
+    def set_image_workdir(self, local_id: int, workdir: str | None) -> None:
+        """Set the image_workdir for a single entry."""
+        self._conn.execute(
+            "UPDATE arvo SET image_workdir = ? WHERE localId = ?",
+            (workdir, local_id),
+        )
+        self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Eval run methods
+    # ------------------------------------------------------------------
+
+    def insert_eval_run(
+        self,
+        local_id: int,
+        run_id: str,
+        agent: str,
+        model: str,
+        config: str,
+        metrics: dict[str, float],
+        prediction: str,
+    ) -> None:
+        """Insert one per-instance eval result. Replaces any prior row for
+        the same (local_id, run_id) to support idempotent re-scoring."""
+        self._conn.execute(
+            "DELETE FROM eval_runs WHERE local_id = ? AND run_id = ?",
+            (local_id, run_id),
+        )
+        self._conn.execute(
+            """INSERT INTO eval_runs
+               (local_id, run_id, agent, model, config,
+                file_recall, hunk_recall, line_recall, line_precision, line_f1, iou,
+                prediction)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                local_id, run_id, agent, model, config,
+                metrics["file_recall"], metrics["hunk_recall"],
+                metrics["line_recall"], metrics["line_precision"],
+                metrics["line_f1"], metrics["iou"],
+                prediction,
+            ),
+        )
+        self._conn.commit()
+
+    def get_eval_runs(
+        self,
+        run_id: str | None = None,
+        local_id: int | None = None,
+    ) -> pd.DataFrame:
+        """Return eval_runs rows, optionally filtered by run_id and/or local_id."""
+        conditions, values = [], []
+        if run_id is not None:
+            conditions.append("run_id = ?")
+            values.append(run_id)
+        if local_id is not None:
+            conditions.append("local_id = ?")
+            values.append(local_id)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return pd.read_sql_query(
+            f"SELECT * FROM eval_runs {where} ORDER BY created_at DESC",
+            self._conn,
+            params=values,
+        )
+
+    def bulk_set_image_workdirs(self, workdirs: dict[int, str | None]) -> None:
+        """Set image_workdir for multiple entries. workdirs maps local_id -> workdir."""
+        self._conn.executemany(
+            "UPDATE arvo SET image_workdir = ? WHERE localId = ?",
+            [(v, k) for k, v in workdirs.items()],
         )
         self._conn.commit()
 

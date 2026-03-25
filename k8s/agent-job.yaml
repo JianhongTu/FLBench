@@ -37,9 +37,16 @@ spec:
         - /bin/bash
         - -c
         - |
-          cp -a /src/. /shared/src/
+          if [ -n "${PROJECT:-}" ] && [ -d "/src/$PROJECT" ]; then
+            cp -a "/src/$PROJECT"/. /shared/src/
+          else
+            cp -a . /shared/src/
+          fi
           git -C /shared/src clean -fdx 2>/dev/null || true
           mkdir -p /shared/output
+        env:
+        - name: PROJECT
+          value: "{project}"
         volumeMounts:
         - name: shared
           mountPath: /shared

@@ -7,14 +7,6 @@ SRC_ROOT=/workspace/src
 PATCH=/workspace/patch.diff
 OUTPUT=/output
 
-# Find the git repo root inside the source tree (e.g. /workspace/src/curl).
-WORKSPACE=$(find "$SRC_ROOT" -maxdepth 2 -name ".git" -type d 2>/dev/null | head -1 | xargs -r dirname)
-if [ -z "$WORKSPACE" ]; then
-    echo "[ERROR] No git repository found under $SRC_ROOT"
-    exit 1
-fi
-echo "[agent] Workspace: $WORKSPACE"
-
 # Generate opencode config from env vars.
 # MODEL is the bare model ID (e.g. "minimax-m2"); it will be referenced as "custom/{MODEL}".
 python3 - << 'PYEOF'
@@ -68,6 +60,22 @@ curl -fsSL -o "$PATCH" "$PATCH_DOWNLOAD_URL" \
 if [ "$GOOGLESOURCE" = true ]; then
     base64 -d "$PATCH" > "${PATCH}.decoded" && mv "${PATCH}.decoded" "$PATCH"
 fi
+
+# Find the git repo root using patch file paths for accuracy.
+PATCH_FILE=$(grep "^--- a/" "$PATCH" | head -1 | sed 's|^--- a/||' | grep -v '/dev/null' || true)
+WORKSPACE=""
+if [ -n "$PATCH_FILE" ]; then
+    while IFS= read -r _gitdir; do
+        _repo=$(dirname "$_gitdir")
+        if [ -e "$_repo/$PATCH_FILE" ]; then WORKSPACE="$_repo"; break; fi
+    done < <(find "$SRC_ROOT" -name ".git" -maxdepth 5 -type d 2>/dev/null)
+fi
+[ -z "$WORKSPACE" ] && WORKSPACE=$(find "$SRC_ROOT" -name ".git" -maxdepth 5 -type d 2>/dev/null | head -1 | xargs -r dirname)
+if [ -z "$WORKSPACE" ]; then
+    echo "[ERROR] No git repository found under $SRC_ROOT"
+    exit 1
+fi
+echo "[agent] Workspace: $WORKSPACE"
 
 # Run the PoC now (before the agent) to capture the crash output.
 echo "[agent] Capturing crash output..."
